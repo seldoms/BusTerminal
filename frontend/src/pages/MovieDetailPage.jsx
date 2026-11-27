@@ -268,7 +268,7 @@ function MovieDetailPage() {
 
                     <div className="detail-interaction-section">
 
-                        {detail.magnets && detail.magnets.length > 0 && (
+                        {(detail.magnets?.length > 0 || selectedMagnet) && (
                             <div className="magnets-section">
                                 <h2 className="section-title">下载选项</h2>
 
@@ -309,91 +309,101 @@ function MovieDetailPage() {
                                     </div>
                                 )}
 
-                                <div className="all-magnets">
-                                    <h3>磁力连结投稿 ⊕</h3>
-                                    <div className="magnets-table-container">
-                                        <table className="magnets-table">
-                                            <thead>
-                                                <tr>
-                                                    <th>磁力名称 ⬇</th>
-                                                    <th>檔案大小</th>
-                                                    <th>分享日期</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {detail.magnets.map((magnet, index) => {
-                                                    const safeMagnet = getSafeMagnetUrl(magnet.magnet);
-                                                    return (
-                                                        <tr key={index}>
-                                                            <td className="magnet-name-cell">
-                                                                <div className="magnet-name-wrapper">
-                                                                    {magnet.resolution && (
-                                                                        <span className="quality-badge">高清</span>
-                                                                    )}
-                                                                    {safeMagnet ? (
-                                                                        <a
-                                                                            href={safeMagnet}
-                                                                            className="magnet-link"
-                                                                            title={magnet.title}
-                                                                        >
-                                                                            {magnet.title}
-                                                                        </a>
-                                                                    ) : (
-                                                                        <span className="magnet-link disabled" title="磁力链接格式异常">
-                                                                            {magnet.title}
-                                                                        </span>
-                                                                    )}
-                                                                    {magnet.has_subtitle && (
-                                                                        <span className="subtitle-badge">字幕</span>
-                                                                    )}
-                                                                </div>
-                                                                <div className="magnet-actions-inline">
+                                {detail.magnets && detail.magnets.length > 0 && (
+                                    <div className="all-magnets">
+                                        <h3>磁力连结投稿 ⊕</h3>
+                                        <div className="magnets-table-container">
+                                            <table className="magnets-table">
+                                                <thead>
+                                                    <tr>
+                                                        <th>磁力名称 ⬇</th>
+                                                        <th>檔案大小</th>
+                                                        <th>分享日期</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {detail.magnets.map((magnet, index) => {
+                                                        const safeMagnet = getSafeMagnetUrl(magnet.magnet);
+                                                        return (
+                                                            <tr key={index}>
+                                                                <td className="magnet-name-cell">
+                                                                    <div className="magnet-name-wrapper">
+                                                                        {magnet.resolution && (
+                                                                            <span className="quality-badge">高清</span>
+                                                                        )}
+                                                                        {safeMagnet ? (
+                                                                            <a
+                                                                                href={safeMagnet}
+                                                                                className="magnet-link"
+                                                                                title={magnet.title}
+                                                                            >
+                                                                                {magnet.title}
+                                                                            </a>
+                                                                        ) : (
+                                                                            <span className="magnet-link disabled" title="磁力链接格式异常">
+                                                                                {magnet.title}
+                                                                            </span>
+                                                                        )}
+                                                                        {magnet.has_subtitle && (
+                                                                            <span className="subtitle-badge">字幕</span>
+                                                                        )}
+                                                                    </div>
+                                                                    <div className="magnet-actions-inline">
                                                                         <button
                                                                             className="action-btn copy-btn"
                                                                             disabled={!safeMagnet}
-                                                                        onClick={async () => {
-                                                                            try {
-                                                                                await navigator.clipboard.writeText(safeMagnet);
-                                                                                showToast('磁力链接已复制', 'success');
-                                                                            } catch (err) {
-                                                                                logSafeError('Copy magnet failed:', err);
-                                                                                showToast('复制失败: ' + getApiErrorMessage(err), 'error');
-                                                                            }
-                                                                        }}
-                                                                        title="复制磁力链接"
-                                                                    >
-                                                                        <CopyIcon />
-                                                                    </button>
-                                                                    <button
-                                                                        className="action-btn download-btn-small"
-                                                                        disabled={!safeMagnet}
-                                                                        onClick={async () => {
-                                                                            try {
-                                                                                const response = await movieApi.downloadMagnet({ magnet_url: safeMagnet });
-                                                                                if (response.success) {
-                                                                                    showToast('已添加到下载队列', 'success');
-                                                                                } else {
-                                                                                    showToast(getApiErrorMessage(response, '添加失败'), 'error');
+                                                                            onClick={async () => {
+                                                                                try {
+                                                                                    await navigator.clipboard.writeText(safeMagnet);
+                                                                                    showToast('磁力链接已复制', 'success');
+                                                                                } catch (err) {
+                                                                                    logSafeError('Copy magnet failed:', err);
+                                                                                    showToast('复制失败: ' + getApiErrorMessage(err), 'error');
                                                                                 }
-                                                                            } catch (err) {
-                                                                                showToast('添加失败: ' + getApiErrorMessage(err), 'error');
-                                                                            }
-                                                                        }}
-                                                                        title="下载"
-                                                                    >
-                                                                        <DownloadIcon />
-                                                                    </button>
-                                                                </div>
-                                                            </td>
-                                                            <td>{magnet.size}</td>
-                                                            <td>{magnet.date_str}</td>
-                                                        </tr>
-                                                    );
-                                                })}
-                                            </tbody>
-                                        </table>
+                                                                            }}
+                                                                            title="复制磁力链接"
+                                                                        >
+                                                                            <CopyIcon />
+                                                                        </button>
+                                                                        <button
+                                                                            className="action-btn download-btn-small"
+                                                                            disabled={!safeMagnet}
+                                                                            onClick={async () => {
+                                                                                try {
+                                                                                    const resolvedMovieId = displayMovieId && displayMovieId !== '未知'
+                                                                                        ? displayMovieId
+                                                                                        : undefined;
+                                                                                    const resolvedTitle = routeTitle || detail.original_title || detail.title || magnet.title || undefined;
+                                                                                    const response = await movieApi.downloadMagnet({
+                                                                                        magnet_url: safeMagnet,
+                                                                                        movie_id: resolvedMovieId,
+                                                                                        title: resolvedTitle,
+                                                                                    });
+                                                                                    if (response.success) {
+                                                                                        showToast('已添加到下载队列', 'success');
+                                                                                    } else {
+                                                                                        showToast(getApiErrorMessage(response, '添加失败'), 'error');
+                                                                                    }
+                                                                                } catch (err) {
+                                                                                    showToast('添加失败: ' + getApiErrorMessage(err), 'error');
+                                                                                }
+                                                                            }}
+                                                                            title="下载"
+                                                                        >
+                                                                            <DownloadIcon />
+                                                                        </button>
+                                                                    </div>
+                                                                </td>
+                                                                <td>{magnet.size}</td>
+                                                                <td>{magnet.date_str}</td>
+                                                            </tr>
+                                                        );
+                                                    })}
+                                                </tbody>
+                                            </table>
+                                        </div>
                                     </div>
-                                </div>
+                                )}
                             </div>
                         )}
                     </div>

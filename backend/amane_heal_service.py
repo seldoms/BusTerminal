@@ -28,6 +28,11 @@ STUCK_ORGANIZE_STATUSES = ("pending", "failed", "not_found")
 # 只有"下载确实完成过"的影片才谈得上入库滞留；否则它只是还没下（生产里这类占了绝大多数）。
 REQUIRED_DOWNLOAD_STATUSES = ("delivered", "downloaded")
 
+# 同一影片连续 media_not_found 达到阈值后转入待人工处理态并退出自愈队列，
+# 避免反复刷新 updated_at 无限占满每小时配额。
+MAX_MEDIA_NOT_FOUND_ATTEMPTS = 3
+EXHAUSTED_ORGANIZE_STATUS = "manual_review"
+
 CONFIG_KEY_ORGANIZE = "amane_organize_enabled"
 CONFIG_KEY_LIBRARY_ID = "amane_library_id"
 
@@ -53,6 +58,7 @@ class AmaneHealService:
         self.safe_exception_label = safe_exception_label or (lambda exc: type(exc).__name__)
         self.display_value_for_log = display_value_for_log or (lambda value: str(value))
         self.config = config
+        self._not_found_counts: Dict[str, int] = {}
 
     # ---------- 检测 ----------
 
@@ -61,16 +67,21 @@ class AmaneHealService:
 
         必须同时约束 download_status：生产里 organize_status=pending 的绝大多数
         片子其实还没下载（只登记了发现），把它们算进来会让检测结果完全失真。
-        数据源是 movie_lifecycle，按 (下载态, 整理态) 组合查询后合并去重，
-        再按 updated_at 过滤出超过阈值的老行。
+        数据源是 movie_lifecycle，按 (下载态, 整理态) 组合在 SQL 层先按 updated_before
+        过滤老滞留条目并升序取最老记录，再合并去重，避免新条目倒序截断老条目。
         """
         now = time.time()
+        cutoff = now - float(older_than_seconds)
         merged: Dict[str, Dict[str, Any]] = {}
         for download_status in REQUIRED_DOWNLOAD_STATUSES:
             for status in STUCK_ORGANIZE_STATUSES:
                 try:
                     rows = self.db.get_movie_lifecycle(
-                        download_status=download_status, organize_status=status, limit=limit
+                        download_status=download_status,
+                        organize_status=status,
+                        updated_before=cutoff,
+                        order_asc=True,
+                        limit=limit,
                     ) or []
                 except Exception as exc:
                     self.logger.warning(
@@ -138,14 +149,26 @@ class AmaneHealService:
             return self._fail(result, title, "find_media", exc)
         media = self._pick_media(listing.get("items") or [], number)
         if media is None or media.get("id") is None:
+            attempts = self._count_recent_media_not_found(movie_id) + 1
+            self._not_found_counts[movie_id] = attempts
+            max_attempts = self._max_not_found_attempts()
             result["stage"] = "find_media"
             result["reason"] = "media_not_found"
-            self.logger.info(
-                "amane heal: no media_file for %s", self.display_value_for_log(movie_id)
-            )
-            # 也记一笔：事件会刷新 movie_lifecycle.updated_at，使这条在滞留阈值窗口内
-            # 不再被巡检反复检出（否则每轮都白查一次 amane）。整理态保持 pending 不变。
-            self._record(movie_id, title, "pending", "media_not_found")
+            result["not_found_attempts"] = attempts
+            if attempts >= max_attempts:
+                result["exhausted"] = True
+                self.logger.warning(
+                    "amane heal: media_not_found reached %s/%s for %s; moving to %s",
+                    attempts, max_attempts, self.display_value_for_log(movie_id), EXHAUSTED_ORGANIZE_STATUS,
+                )
+                self._record(movie_id, title, EXHAUSTED_ORGANIZE_STATUS, "media_not_found_exhausted")
+            else:
+                self.logger.info(
+                    "amane heal: no media_file for %s (attempt %s/%s)",
+                    self.display_value_for_log(movie_id), attempts, max_attempts,
+                )
+                # 未达上限前记一笔并刷新 updated_at，使该条在滞留阈值窗口内暂不重复检出。
+                self._record(movie_id, title, "pending", "media_not_found")
             return result
 
         media_id = media.get("id")
@@ -213,6 +236,7 @@ class AmaneHealService:
             self._refresh_jellyfin()
 
         # ⑥ 回写终态
+        self._not_found_counts.pop(movie_id, None)
         result["healed"] = True
         result["stage"] = "completed"
         self._record(movie_id, title, "completed", "healed")
@@ -284,6 +308,37 @@ class AmaneHealService:
         return report
 
     # ---------- 内部 ----------
+
+    def _max_not_found_attempts(self) -> int:
+        raw = getattr(self.config, "AMANE_HEAL_MAX_NOT_FOUND_ATTEMPTS", MAX_MEDIA_NOT_FOUND_ATTEMPTS)
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            return MAX_MEDIA_NOT_FOUND_ATTEMPTS
+
+    def _count_recent_media_not_found(self, movie_id: str) -> int:
+        """统计该影片最近连续的 amane_heal/media_not_found 次数（重启不丢计数）。"""
+        reader = getattr(self.db, "get_movie_lifecycle_events", None)
+        if callable(reader):
+            try:
+                events = reader(movie_id, limit=50) or []
+            except Exception:
+                events = None
+            if isinstance(events, list):
+                count = 0
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("event_type") != "amane_heal":
+                        if event.get("organize_status"):
+                            break
+                        continue
+                    if event.get("reason") == "media_not_found":
+                        count += 1
+                    else:
+                        break
+                return count
+        return int(self._not_found_counts.get(movie_id, 0))
 
     def _client(self) -> Any:
         """拿 amane HTTP 客户端：优先用注入的，否则向 amane_service 要。"""

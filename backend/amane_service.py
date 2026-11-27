@@ -271,8 +271,9 @@ class AmaneService:
         }
         try:
             client = self.get_client(require_token=False)
+            health = client.health()
             status["reachable"] = True
-            status["version"] = client.health().get("version")
+            status["version"] = health.get("version") if isinstance(health, dict) else None
         except AmaneError as exc:
             status["error"] = exc.as_dict()
             return status

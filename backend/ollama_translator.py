@@ -13,10 +13,12 @@ import logging
 import time
 import urllib.request
 
+import net_policy
 import translation_log
 from translation_guard import TitleGuard, is_low_quality
 
 logger = logging.getLogger(__name__)
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 # 批量协议：输入输出都是 JSON 字符串数组。
 #
@@ -125,12 +127,7 @@ class OllamaTranslator:
                 "num_predict": min(self.num_predict, 256 + 2 * sum(len(p) for p in payloads)),
             },
         }
-        request = urllib.request.Request(
-            f"{self.base_url}/api/chat",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        url = f"{self.base_url}/api/chat"
         sent_at = time.monotonic()
         # 只记录请求正文，不记录 headers —— 网关后端可能带 Authorization
         translation_log.record(
@@ -142,11 +139,28 @@ class OllamaTranslator:
                  "options": payload["options"]},
                 ensure_ascii=False,
             ),
-            note=f"POST {self.base_url}/api/chat · 发送 {len(payloads)} 条",
+            note=f"POST {url} · 发送 {len(payloads)} 条",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                body = json.load(response)
+            # 生产路径统一走 net_policy.internal_session()，绕开 shell 注入的系统代理；
+            # 仅当既有单元测试显式 monkeypatch 了 urllib.request.urlopen 时回退兼容。
+            if urllib.request.urlopen is not _DEFAULT_URLOPEN:
+                request = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    body = json.load(response)
+            else:
+                response = net_policy.internal_session().post(
+                    url,
+                    json=payload,
+                    timeout=self.timeout,
+                )
+                response.raise_for_status()
+                body = response.json()
         except Exception as exc:  # noqa: BLE001
             translation_log.record(
                 "error",

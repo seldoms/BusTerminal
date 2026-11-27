@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Ban } from 'lucide-react';
-import { getApiErrorMessage, getProxyImageUrl, logSafeError, movieApi } from '../api';
+import { getApiErrorMessage, getProxyImageUrl, logSafeError, movieApi, redactText } from '../api';
 import { useToast } from '../components/Toast';
 import CardGrid from '../components/CardGrid';
 import ContentContainer from '../components/ContentContainer';
+import { ERROR_SUMMARY_LABELS, labelOf } from '../utils/displayLabels';
 import './SubscriptionsPage.css';
 
 // 假名是日文独有的标志：名字里没有假名就说明它已经是中文，送进翻译器拿不到译文，
@@ -420,20 +421,43 @@ function SubscriptionCard({ sub, stats, expanded, translatedName, onDelete, onTo
                     {taskList.length === 0 ? (
                         <div style={{ padding: '10px', textAlign: 'center' }}>暂无记录</div>
                     ) : (
-                        [...taskList].reverse().slice(0, 10).map((task, index) => (
-                            <div key={`${task.id || task.title}-${index}`} className={`detail-item ${task.status}`}>
-                                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginRight: '10px' }}>
-                                    {task.title}
-                                </span>
-                                <span style={{ fontSize: '10px' }}>
-                                    {task.status === 'submitted'
-                                        ? '已提交'
-                                        : task.status === 'waiting_external_service'
-                                            ? `等待服务（已重试 ${task.retry_count || 0} 次）`
-                                            : '排队中'}
-                                </span>
-                            </div>
-                        ))
+                        [...taskList].reverse().slice(0, 10).map((task, index) => {
+                            const statusText = task.status === 'submitted'
+                                ? '已提交'
+                                : task.status === 'waiting_external_service'
+                                    ? `等待服务（已重试 ${task.retry_count || 0} 次）`
+                                    : task.status === 'failed'
+                                        ? '失败'
+                                        : task.status === 'cancelled'
+                                            ? '已取消'
+                                            : task.status === 'duplicate_skipped'
+                                                ? '重复跳过'
+                                                : '排队中';
+                            const rawError = task.error_message ? redactText(task.error_message) : '';
+                            const errorSummary = rawError
+                                ? labelOf(ERROR_SUMMARY_LABELS, rawError, '任务执行失败，后台将自动重试')
+                                : '';
+                            return (
+                                <div key={`${task.id || task.title}-${index}`} className={`detail-item ${task.status || ''}`} style={{ flexDirection: 'column', alignItems: 'stretch', gap: '2px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                                        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                            {task.title}
+                                        </span>
+                                        <span style={{ fontSize: '10px', flexShrink: 0, color: task.status === 'failed' ? 'var(--error, #ef4444)' : undefined }}>
+                                            {statusText}
+                                        </span>
+                                    </div>
+                                    {errorSummary && (
+                                        <div
+                                            title={`最近错误：${errorSummary}`}
+                                            style={{ fontSize: '10px', color: 'var(--error, #ef4444)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                        >
+                                            最近错误：{errorSummary}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })
                     )}
                 </div>
             )}

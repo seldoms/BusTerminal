@@ -9,6 +9,7 @@ import {
 } from 'chart.js';
 import { Bar, Doughnut, Line } from 'react-chartjs-2';
 import { getBiOverview, getApiErrorMessage, logSafeError } from '../api';
+import { DOWNLOAD_STATUS_LABELS, labelOf } from '../utils/displayLabels';
 import './BIDashboardPage.css';
 
 ChartJS.register(
@@ -191,7 +192,7 @@ export default function BIDashboardPage() {
         const rows = (down.by_status || []).filter((r) => r.count > 0);
         if (!rows.length) return null;
         return {
-            labels: rows.map((r) => r.status),
+            labels: rows.map((r) => labelOf(DOWNLOAD_STATUS_LABELS, r.status, '其他状态')),
             datasets: [{
                 data: rows.map((r) => r.count),
                 backgroundColor: rows.map((_, i) => PALETTE[i % PALETTE.length]),
@@ -224,7 +225,7 @@ export default function BIDashboardPage() {
             {(data?.warnings || []).length > 0 && (
                 <div className="bi-alert warn">
                     <AlertTriangle size={15} />
-                    <span>部分指标暂不可用：{data.warnings.join('；')}</span>
+                    <span>部分指标暂不可用（{data.warnings.length} 项），请稍后重试</span>
                 </div>
             )}
 
@@ -328,7 +329,7 @@ export default function BIDashboardPage() {
                                 {(down.by_status || []).map((row, i) => (
                                     <div key={row.status} className="bi-legend-item">
                                         <span className="bi-dot" style={{ background: PALETTE[i % PALETTE.length] }} />
-                                        <span className="bi-legend-label">{row.status}</span>
+                                        <span className="bi-legend-label">{labelOf(DOWNLOAD_STATUS_LABELS, row.status, '其他状态')}</span>
                                         <span className="bi-legend-value">{row.count}</span>
                                     </div>
                                 ))}

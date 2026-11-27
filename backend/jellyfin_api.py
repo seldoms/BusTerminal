@@ -1,17 +1,20 @@
 
 import base64
+from collections import OrderedDict
 import requests
 import logging
 import re
+import threading
 from typing import Any, Optional, Dict, List
 from database import db, display_value_for_log, parse_bool_value, parse_int_value
 from net_policy import internal_session
 
 logger = logging.getLogger(__name__)
 JELLYFIN_PROBE_TIMEOUT_SECONDS = 3
+MAX_ITEM_CACHE_SIZE = 500
 
-# 清洗扫描要用的字段。刻意不含 People / MediaSources：带上它们 Jellyfin 每次要多做
-# 几次关联查询，200 条一页要 3~4 秒，全库扫描扛不住。
+# 清洗扫描要用的字段。刻意不含 People（带上 People 会让 Jellyfin 每页额外做大量
+# 人员关联查询，拖慢全库扫描）；保留 MediaSources 供路径与体积兜底读取。
 CURATION_ITEM_FIELDS = (
     "Name,OriginalTitle,Overview,Taglines,ProviderIds,Genres,Tags,Studios,"
     "ProductionYear,PremiereDate,LockedFields,ImageTags,Path,MediaSources"
@@ -111,8 +114,23 @@ class JellyfinClient:
     Jellyfin API 客户端，用于补全人员(女优)元数据。
     """
     def __init__(self):
-        self._item_cache: Dict[str, Dict] = {}
+        self._item_cache: OrderedDict[str, Dict] = OrderedDict()
+        self._item_cache_lock = threading.Lock()
         self.reload_config()
+
+    def _cache_put(self, item_id: str, item: Dict) -> None:
+        with self._item_cache_lock:
+            self._item_cache[item_id] = item
+            self._item_cache.move_to_end(item_id)
+            while len(self._item_cache) > MAX_ITEM_CACHE_SIZE:
+                self._item_cache.popitem(last=False)
+
+    def _cache_get(self, item_id: str) -> Optional[Dict]:
+        with self._item_cache_lock:
+            cached = self._item_cache.get(item_id)
+            if cached is not None:
+                self._item_cache.move_to_end(item_id)
+            return cached
 
     def reload_config(self):
         """从数据库或环境变量重新加载 Jellyfin 配置，测试环境使用本地兜底值。"""
@@ -678,7 +696,7 @@ class JellyfinClient:
             for item in _dict_items(resp.json().get("Items")):
                 item_id = str(item.get("Id") or "").strip()
                 if item_id:
-                    self._item_cache[item_id] = item
+                    self._cache_put(item_id, item)
         except Exception as e:
             logger.error("Jellyfin API Error (load_items_for_ids): %s", exception_type(e))
 
@@ -687,7 +705,7 @@ class JellyfinClient:
         item_id = str(item_id or "").strip()
         if not item_id:
             return None
-        cached = self._item_cache.get(item_id)
+        cached = self._cache_get(item_id)
         if cached:
             return cached
         if not is_valid_jellyfin_item_id(item_id) or not self.host or not self.api_key:
@@ -707,15 +725,16 @@ class JellyfinClient:
                 if resp.status_code == 200:
                     item = resp.json()
                     if isinstance(item, dict) and item.get("Id"):
-                        self._item_cache[item_id] = item
+                        self._cache_put(item_id, item)
                         return item
             except Exception as e:
                 logger.debug("Jellyfin item_snapshot probe failed: %s", exception_type(e))
         return None
 
     def forget_items(self, item_ids: List[str]) -> None:
-        for item_id in item_ids or []:
-            self._item_cache.pop(str(item_id or "").strip(), None)
+        with self._item_cache_lock:
+            for item_id in item_ids or []:
+                self._item_cache.pop(str(item_id or "").strip(), None)
 
     def update_item_metadata(self, item_id: str, metadata: Dict) -> Dict:
         """整体回写条目元数据。

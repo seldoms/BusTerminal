@@ -1,6 +1,10 @@
+import ipaddress
 import math
 from typing import Any, Callable, Dict, List
 from urllib.parse import urlparse
+
+import download_policy
+import dns_fallback
 
 
 SENSITIVE_SYSTEM_CONFIG_KEYS = {"baidu_secret", "jellyfin_api_key", "email_pass", "system_proxy"}
@@ -48,6 +52,25 @@ def sanitize_pasted_config_payload(data: Dict[str, Any]) -> Dict[str, Any]:
     return cleaned
 
 
+def valid_dns_servers(value: Any) -> bool:
+    """设置页保存时严格校验：留空=默认，填了就必须每项都是合法 IPv4。"""
+    if value is None:
+        return True
+    items = value if isinstance(value, (list, tuple)) else str(value).replace(";", ",").replace(" ", ",").split(",")
+    cleaned = [str(x).strip() for x in items if str(x).strip()]
+    if not cleaned:
+        return True
+    if len(cleaned) > dns_fallback.MAX_SERVERS:
+        return False
+    for item in cleaned:
+        try:
+            if ipaddress.ip_address(item).version != 4:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 class SystemConfigService:
     def __init__(
         self,
@@ -79,12 +102,21 @@ class SystemConfigService:
             "jellyfin_api_key": "",
             "jable_hot_auto_download": False,
             "internal_proxy_enabled": self.config.INTERNAL_PROXY_ENABLED,
+            "dns_fallback_enabled": True,
+            "dns_servers": dns_fallback.DEFAULT_DNS_SERVERS_TEXT,
+            "qb_api_timeout_seconds": getattr(self.config, "QB_API_TIMEOUT_SECONDS", 20.0),
             "automation_mode": "suggest",
             "auto_follow_enabled": False,
             "auto_subscribe_enabled": False,
             "auto_download_enabled": False,
             "auto_cleanup_enabled": False,
             "auto_download_daily_limit": 3,
+            "jable_hot_periods": list(download_policy.DEFAULT_HOT_PERIODS),
+            "jable_hot_items_per_period": download_policy.DEFAULT_HOT_ITEMS_PER_PERIOD,
+            "jable_hot_pending_limit": download_policy.DEFAULT_HOT_PENDING_LIMIT,
+            "jable_hot_fill_second_page": download_policy.DEFAULT_HOT_FILL_SECOND_PAGE,
+            "preferred_resolution": download_policy.DEFAULT_PREFERRED_RESOLUTION,
+            "ollama_batch_size": 10,
             "delivery_folder": self.config.DELIVERY_FOLDER,
             "jellyfin_library_name": self.default_jellyfin_library_name,
             "cleanup_enabled": False,
@@ -92,13 +124,8 @@ class SystemConfigService:
             "cleanup_run_hour": 3,
             "jellyfin_delete_enabled": False,
             "jellyfin_auto_approve_candidates": False,
-            "jellyfin_auto_delete_enabled": False,
-            "auto_delete_mode": "both",
-            "auto_delete_run_hour": 3,
-            "auto_delete_watch_count_max": 1,
-            "auto_delete_keep_favorite": True,
-            "auto_delete_batch_limit": 50,
-            "auto_delete_retention_days": 30,
+            # 旧的 auto_delete_* 配置由独立的清理任务读取，不走 /api/config/system：
+            # 原先挂在 defaults 里 GET 会返回、POST 模型又没有字段，属于死配置，移除。
             "email_enabled": False,
             "email_host": "smtp.qq.com",
             "email_port": 465,
@@ -113,6 +140,13 @@ class SystemConfigService:
             if key in SENSITIVE_SYSTEM_CONFIG_KEYS:
                 payload[key] = ""
                 payload[f"{key}_configured"] = bool(resolved)
+                continue
+            # 这两个键在库里可能存成字符串（早期 set_config 写入），前端开关要拿到真 bool。
+            if key == "dns_fallback_enabled":
+                payload[key] = dns_fallback.enabled()
+                continue
+            if key == "dns_servers":
+                payload[key] = dns_fallback.servers_text(resolved)
                 continue
             payload[key] = resolved
         return payload
@@ -154,6 +188,9 @@ class SystemConfigService:
             "cleanup_progress_threshold": (0, 100),
             "cleanup_run_hour": (0, 23),
             "email_port": (1, 65535),
+            "jable_hot_items_per_period": (1, 100),
+            "jable_hot_pending_limit": (1, 200),
+            "ollama_batch_size": (1, 30),
         }
 
         for key, (minimum, maximum) in numeric_ranges.items():
@@ -191,8 +228,24 @@ class SystemConfigService:
             system_proxy = str(data.get("system_proxy") or "").strip()
             if system_proxy and not self.is_valid_http_config_url(system_proxy, allow_credentials=True):
                 errors.append("system_proxy_invalid_url")
+        if "dns_servers" in data and not valid_dns_servers(data.get("dns_servers")):
+            errors.append("dns_servers_invalid")
+        if "qb_api_timeout_seconds" in data:
+            try:
+                qb_timeout = float(data.get("qb_api_timeout_seconds"))
+                if not 5.0 <= qb_timeout <= 120.0:
+                    raise ValueError("out_of_range")
+            except (TypeError, ValueError):
+                errors.append("qb_api_timeout_seconds_invalid")
         if "delivery_folder" in data:
             delivery_folder = str(data.get("delivery_folder") or "").strip()
             if delivery_folder and not self.normalize_qb_root_path(delivery_folder):
                 errors.append("delivery_folder_invalid_path")
+        if "jable_hot_periods" in data:
+            periods = data.get("jable_hot_periods")
+            if (not isinstance(periods, list)
+                    or any(period not in download_policy.HOT_PERIODS for period in periods)):
+                errors.append("jable_hot_periods_invalid")
+        if "preferred_resolution" in data and data.get("preferred_resolution") not in download_policy.RESOLUTIONS:
+            errors.append("preferred_resolution_invalid")
         return errors

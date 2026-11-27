@@ -44,6 +44,7 @@ class QBService:
         normalize_qb_category: Callable[[Any], Optional[str]],
         run_jav_file_filter_once: Callable[[], Dict[str, Any]],
         control_all_confirmation: str,
+        safe_exception_label: Optional[Callable[[Exception], str]] = None,
     ):
         self.db = db
         self.qb_api = qb_api
@@ -58,6 +59,7 @@ class QBService:
         self.normalize_qb_category = normalize_qb_category
         self.run_jav_file_filter_once = run_jav_file_filter_once
         self.control_all_confirmation = control_all_confirmation
+        self.safe_exception_label = safe_exception_label or (lambda exc: exc.__class__.__name__)
         self._last_incomplete_config_warn = 0.0
         self._last_unavailable_reason = "qb_not_configured"
         self.session_provider: Optional[Callable[[], Any]] = None
@@ -302,7 +304,7 @@ class QBService:
                 return self._session, base_url
 
         try:
-            session = self.qb_api.login(base_url, username, password, timeout=5, verify=verify_ssl)
+            session = self.qb_api.login(base_url, username, password, timeout=self.qb_api.api_timeout(), verify=verify_ssl)
         except Exception:
             session = None
 
@@ -340,8 +342,12 @@ class QBService:
                 self.invalidate_session()
                 return self.unavailable_response()
             return {"success": True, "data": {"version": version, "server_state": state}}
+        except self.qb_api.QBSessionExpired:
+            self.invalidate_session()
+            self._last_unavailable_reason = "qb_session_expired"
+            return self.unavailable_response()
         except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError) as e:
-            self.logger.warning("QB get_status connection failed: %s", e)
+            self.logger.warning("QB get_status connection failed: %s", self.safe_exception_label(e))
             self.record_failure()
             return self.unavailable_response()
 
@@ -364,16 +370,17 @@ class QBService:
         ]
 
     def build_dashboard(self, session: Any, base_url: str) -> Dict[str, Any]:
-        main_data = self.qb_api.get_main_data(session, base_url)
-        server_state = main_data.get("server_state") or {}
-        main_torrents = main_data.get("torrents")
-        if isinstance(main_torrents, dict):
-            torrents = [torrent for torrent in main_torrents.values() if isinstance(torrent, dict)]
-        elif isinstance(main_torrents, list):
-            torrents = [torrent for torrent in main_torrents if isinstance(torrent, dict)]
-        else:
-            torrents = self.qb_api.get_torrents(session, base_url)
-        transfer = server_state or self.qb_api.get_transfer_info(session, base_url)
+        # 使用增量 rid 的 get_server_state + get_torrents，不再调 get_main_data(rid=0)
+        # 每次全量拉取 26MB 导致下载面板超时（KI-085）。
+        server_state = self.qb_api.get_server_state(session, base_url) or {}
+        if not isinstance(server_state, dict):
+            server_state = {}
+        torrents = self.qb_api.get_torrents(session, base_url)
+        if not isinstance(torrents, list):
+            torrents = []
+        transfer = server_state or self.qb_api.get_transfer_info(session, base_url) or {}
+        if not isinstance(transfer, dict):
+            transfer = {}
         queue_stats = self.db.get_queue_stats()
 
         free_space = int(max(self.safe_number(server_state.get("free_space_on_disk")), 0))
@@ -466,7 +473,7 @@ class QBService:
                 },
             }
         except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError) as e:
-            self.logger.warning("QB get_dashboard connection failed: %s", e)
+            self.logger.warning("QB get_dashboard connection failed: %s", self.safe_exception_label(e))
             self.record_failure()
             return {
                 "success": True,
@@ -517,7 +524,7 @@ class QBService:
                 "offset": offset,
             }
         except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError) as e:
-            self.logger.warning("QB get_torrents connection failed: %s", e)
+            self.logger.warning("QB get_torrents connection failed: %s", self.safe_exception_label(e))
             self.record_failure()
             return self.unavailable_response()
 
@@ -547,13 +554,25 @@ class QBService:
 
         try:
             fn = self.qb_api.pause_torrents if action == "pause" else self.qb_api.resume_torrents
-            success = fn(session, base_url, hashes)
+            try:
+                success = fn(session, base_url, hashes)
+            except self.qb_api.QBSessionExpired:
+                self.invalidate_session()
+                session, base_url = self.session()
+                if not session:
+                    self._last_unavailable_reason = "qb_session_expired"
+                    return self.unavailable_response()
+                success = fn(session, base_url, hashes)
             count = "all" if payload.all else len(hashes)
             if not success:
                 return {"success": False, "message": "qb_torrent_control_failed", "count": count}
             return {"success": True, "count": count}
+        except self.qb_api.QBSessionExpired:
+            self.invalidate_session()
+            self._last_unavailable_reason = "qb_session_expired"
+            return self.unavailable_response()
         except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError) as e:
-            self.logger.warning("QB control_torrents connection failed: %s", e)
+            self.logger.warning("QB control_torrents connection failed: %s", self.safe_exception_label(e))
             self.record_failure()
             return self.unavailable_response()
 

@@ -8,7 +8,7 @@ export default function SettingsNotifyTab({ sysConfig, handleSysChange }) {
                 <div className="card-body">
                     <div className="toggle-control-row">
                         <div>
-                            <span className="toggle-label">启用邮件通知 (Email Alerts)</span>
+                            <span className="toggle-label">启用邮件通知</span>
                             <span className="toggle-help">当遇到重要事件或自动下载成功时发送总结邮件</span>
                         </div>
                         <label className="settings-switch">

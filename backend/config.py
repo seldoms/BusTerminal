@@ -204,6 +204,10 @@ QB_PORT: str = os.getenv('QB_PORT')
 QB_USERNAME: str = os.getenv('QB_USERNAME', 'admin')
 QB_PASSWORD: str = os.getenv('QB_PASSWORD', '')
 QB_VERIFY_SSL: bool = os.getenv('QB_VERIFY_SSL', 'true').lower() == 'true'
+# qB API 单次请求超时。默认 20s：生产实测 sync/maindata 全量约 26MB/6~8s，
+# 旧代码硬编码 5s 导致 groom / 磁盘监控每轮 ReadTimeout。运行时可用 DB config
+# 键 qb_api_timeout_seconds 覆盖（设置页 06「网络与代理」可改）。
+QB_API_TIMEOUT_SECONDS: float = get_float_env('QB_API_TIMEOUT_SECONDS', 20.0, minimum=5.0, maximum=120.0)
 
 # ========== amane（本地媒体库执行层）配置 ==========
 # BusTerminal 不碰文件；扫描/整理/刮削/清理全部通过 amane 的 HTTP API 触发。
@@ -219,7 +223,7 @@ AMANE_TASK_TIMEOUT_SECONDS: float = min(
 )
 
 # 入库自愈巡检：定时找出「下载已完成、却迟迟没被整理入库」的影片，自动补号 + 刮削 + 整理
-# （绕开 amane refresh 失败，见 docs/AMANE_INGEST_HEAL.md）。
+# （绕开 amane refresh 失败，见 项目内部文档）。
 # **默认关闭** —— 这是会自动写 amane 的操作，开关交给运维；每轮限量、串行处理，避免打爆刮削源。
 AMANE_HEAL_ENABLED: bool = os.getenv(
     'AMANE_HEAL_ENABLED', 'false',

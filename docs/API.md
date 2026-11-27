@@ -4,7 +4,7 @@
 
 Runtime documentation: `/docs`; machine-readable schema: `/openapi.json`.
 
-The service currently has no built-in authentication. Keep it on a trusted LAN or behind an authenticated reverse proxy/VPN.
+Built-in authentication uses HMAC-SHA256 Bearer tokens (`/api/auth/setup`, `/api/auth/login`, `/api/auth/status`), enforced whenever `REQUIRE_AUTH` is enabled (default `true`) and at least one admin user exists in the database (`/api/health/*`, `/api/proxy/image`, and `/api/webhooks/jellyfin` remain exempt). Still keep the service on a trusted LAN or behind an authenticated reverse proxy/VPN.
 
 ## Verification levels
 
@@ -12,7 +12,7 @@ The service currently has no built-in authentication. Keep it on a trusted LAN o
 - `local-write`: changes BusTerminal's local database/cache/configuration; verify in an isolated test database.
 - `external-write`: may control qBittorrent/Jellyfin or enqueue real downloads; automated tests must mock the external service.
 
-Operations: 139 total; 75 read-only; 51 local-write; 13 external-write.
+Operations: 142 total; 77 read-only; 51 local-write; 14 external-write.
 
 ## Endpoints
 
@@ -68,6 +68,7 @@ Operations: 139 total; 75 read-only; 51 local-write; 13 external-write.
 | `POST` | `/api/cache/warmup` | `local-write` | - | - | required | Warmup Cache |
 | `POST` | `/api/category/refresh` | `local-write` | - | query:url* | - | Refresh Category |
 | `GET` | `/api/cleanup/candidates` | `read-only` | - | query:status, query:limit, query:offset | - | Get Cleanup Candidates |
+| `POST` | `/api/cleanup/candidates/execute` | `external-write` | - | - | required | Execute Cleanup Candidates |
 | `POST` | `/api/cleanup/candidates/{candidate_id}/approve` | `local-write` | - | path:candidate_id* | required | Approve Cleanup Candidate |
 | `POST` | `/api/cleanup/candidates/{candidate_id}/reject` | `local-write` | - | path:candidate_id* | required | Reject Cleanup Candidate |
 | `GET` | `/api/config/schedule` | `read-only` | - | - | - | Get Scrape Schedule |
@@ -93,6 +94,7 @@ Operations: 139 total; 75 read-only; 51 local-write; 13 external-write.
 | `GET` | `/api/health/live` | `read-only` | - | - | - | Health Live |
 | `POST` | `/api/homepage/refresh` | `local-write` | - | - | - | Refresh Homepage |
 | `GET` | `/api/jable/hot` | `read-only` | - | query:page, query:limit, query:sort_by, query:force_refresh, query:translate | - | Get Jable Hot Movies |
+| `GET` | `/api/jable/hot/pipeline` | `read-only` | - | - | - | Get Jable Hot Pipeline |
 | `GET` | `/api/jable/search_magnet` | `read-only` | - | query:video_id* | - | Search Jable Magnet |
 | `GET` | `/api/jellyfin/behavior/insights` | `read-only` | - | query:library_id, query:scan_limit, query:sample_limit, query:strong_preference_min_plays | - | Get Jellyfin Behavior Insights |
 | `GET` | `/api/jellyfin/behavior/movies` | `read-only` | - | query:bucket, query:library_id, query:limit, query:offset, query:scan_limit, query:strong_preference_min_plays | - | Get Jellyfin Behavior Movies |
@@ -150,6 +152,7 @@ Operations: 139 total; 75 read-only; 51 local-write; 13 external-write.
 | `POST` | `/api/subtitles/backfill` | `local-write` | - | query:limit | - | Backfill Subtitles |
 | `GET` | `/api/subtitles/coverage` | `read-only` | - | - | - | Subtitle Coverage |
 | `POST` | `/api/subtitles/fetch` | `local-write` | - | - | required | Fetch Subtitle Endpoint |
+| `GET` | `/api/system/schedule-overview` | `read-only` | - | - | - | Get Schedule Overview |
 | `GET` | `/api/tasks/external` | `read-only` | - | query:status, query:task_type, query:limit, query:offset | - | Get External Tasks |
 | `GET` | `/api/tasks/status` | `read-only` | - | - | - | Get Task Status |
 | `POST` | `/api/translate/batch` | `local-write` | - | - | required | Batch Translate |

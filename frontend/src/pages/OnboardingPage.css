@@ -595,6 +595,7 @@ select.ob-input {
     border-top: 1px solid var(--border);
 }
 
+.ob-footer-left,
 .ob-footer-right {
     display: flex;
     gap: 10px;
@@ -611,6 +612,12 @@ select.ob-input {
 
     .ob-footer {
         padding: 12px 14px;
+        flex-wrap: wrap;
+    }
+
+    .ob-footer-left,
+    .ob-footer-right {
+        flex-wrap: wrap;
     }
 
     .ob-step-label {

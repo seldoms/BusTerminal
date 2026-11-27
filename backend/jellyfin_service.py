@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 import requests
 
+import net_policy
 from number_parsing import extract_number
 from person_name_utils import (
     is_plausible_person_name,
@@ -138,7 +139,7 @@ class JellyfinService:
                 }
             return server_info
         except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError) as e:
-            self.logger.warning("Jellyfin probe connection failed: %s", e)
+            self.logger.warning("Jellyfin probe connection failed: %s", self.safe_exception_label(e))
             self.record_failure()
             return None
 
@@ -1677,7 +1678,7 @@ class JellyfinService:
 
         def _find_mpv_session():
             """从 /Sessions 中找到 jellyfin-mpv-shim 注册的会话。"""
-            resp = requests.get(f"{host}/Sessions", headers=headers, timeout=5)
+            resp = net_policy.internal_session().get(f"{host}/Sessions", headers=headers, timeout=5)
             if resp.status_code != 200:
                 return None
             sessions = resp.json() if isinstance(resp.json(), list) else []
@@ -1690,7 +1691,7 @@ class JellyfinService:
 
         def _send_play_command(session_id: str):
             """向指定 Session 下发 PlayNow 远程播放指令。"""
-            resp = requests.post(
+            resp = net_policy.internal_session().post(
                 f"{host}/Sessions/{session_id}/Playing",
                 headers=headers,
                 params={
@@ -1732,7 +1733,7 @@ class JellyfinService:
                 }
 
         except Exception as e:
-            self.logger.warning("play_item_mpv error: %s", e)
+            self.logger.warning("play_item_mpv error: %s", self.safe_exception_label(e))
             return {
                 "success": True,
                 "mpv_launched": False,

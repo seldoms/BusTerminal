@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { Activity, Film, Home, Sparkles, Flame, Captions, Monitor, UserRound, LayoutGrid, Bell, Download, Search, Sun, Moon, Columns, Settings, RefreshCw, Server, LogOut, ChevronDown, BarChart3, History } from 'lucide-react';
+import { Activity, AlertTriangle, Film, Home, Sparkles, Flame, Captions, Monitor, UserRound, LayoutGrid, Bell, Download, Search, Sun, Moon, Columns, Settings, RefreshCw, Server, LogOut, ChevronDown, BarChart3, History, Trash2, UserCheck } from 'lucide-react';
 import {
     CARD_WIDTH_MAX,
     CARD_WIDTH_MIN,
     useLayoutSettings,
 } from '../layoutSettings';
-import { authApi, getAuthToken, clearAuthToken } from '../api';
+import { authApi, movieApi, getAuthToken, clearAuthToken } from '../api';
 import './Navbar.css';
 
 const LAYOUT_MODE_LABELS = {
@@ -32,6 +32,8 @@ const MORE_NAV_ITEMS = [
     { to: '/downloads', label: '下载', Icon: Download },
     { to: '/tasks', label: '任务', Icon: Activity },
     { to: '/lifecycle', label: '生命周期', Icon: History },
+    { to: '/candidates', label: '关注候选', Icon: UserCheck },
+    { to: '/cleanup', label: '已看清理', Icon: Trash2 },
     { to: '/library', label: '媒体库', Icon: Server },
     { to: '/bi', label: '数据看板', Icon: BarChart3 },
 ];
@@ -96,6 +98,8 @@ function Navbar() {
     const [searchQuery, setSearchQuery] = useState('');
     const [isDarkMode, setIsDarkMode] = useState(false);
     const [showLogout, setShowLogout] = useState(false);
+    const [healthAlert, setHealthAlert] = useState({ diskPaused: false, diskInfo: null, alerts: [] });
+    const authRequiredRef = useRef(false);
 
     const [isMoreOpen, setIsMoreOpen] = useState(false);
     const [isNavCollapsed, setIsNavCollapsed] = useState(false);
@@ -103,19 +107,93 @@ function Navbar() {
     const moreMenuRef = useRef(null);
     const moreMeasureRef = useRef(null);
 
-    // 鉴权启用且已登录时显示退出按钮；路由变化时重查 token（登录/退出后及时刷新）
+    // 鉴权启用且已登录时显示退出按钮：仅挂载拉取一次 auth/status，之后监听登录态变化事件，避免每次路由切换重复发请求
     useEffect(() => {
         let cancelled = false;
+        const syncLogoutVisibility = () => {
+            setShowLogout(Boolean(authRequiredRef.current && getAuthToken()));
+        };
         authApi.getStatus()
             .then((res) => {
                 if (cancelled) return;
-                setShowLogout(Boolean(res?.success && res.data?.auth_required && getAuthToken()));
+                authRequiredRef.current = Boolean(res?.success && res.data?.auth_required);
+                syncLogoutVisibility();
             })
             .catch(() => {
-                if (!cancelled) setShowLogout(false);
+                if (!cancelled) {
+                    authRequiredRef.current = false;
+                    setShowLogout(false);
+                }
             });
-        return () => { cancelled = true; };
-    }, [location.pathname]);
+
+        window.addEventListener('bus-terminal:auth-changed', syncLogoutVisibility);
+        window.addEventListener('storage', syncLogoutVisibility);
+        return () => {
+            cancelled = true;
+            window.removeEventListener('bus-terminal:auth-changed', syncLogoutVisibility);
+            window.removeEventListener('storage', syncLogoutVisibility);
+        };
+    }, []);
+
+    // 健康与磁盘熔断极简巡检（后台页签暂停，切回即刷）
+    const isLoginPage = location.pathname === '/login';
+    useEffect(() => {
+        if (isLoginPage) return undefined;
+        let cancelled = false;
+        let timer = null;
+
+        const pollHealth = async () => {
+            if (cancelled) return;
+            if (typeof document !== 'undefined' && document.hidden) return;
+            const [depsSettled, tasksSettled] = await Promise.allSettled([
+                movieApi.getHealthDeps(),
+                movieApi.getTaskStatus(),
+            ]);
+            if (cancelled) return;
+
+            const alerts = depsSettled.status === 'fulfilled' && Array.isArray(depsSettled.value?.alerts)
+                ? depsSettled.value.alerts
+                : [];
+            const taskList = tasksSettled.status === 'fulfilled' && Array.isArray(tasksSettled.value?.data?.tasks)
+                ? tasksSettled.value.data.tasks
+                : [];
+            const diskTask = taskList.find((task) => task?.name === 'disk_space_monitor_task');
+            const diskSummary = diskTask?.last_summary || null;
+            const diskPaused = Boolean(diskSummary?.paused);
+
+            setHealthAlert({
+                diskPaused,
+                diskInfo: diskSummary,
+                alerts,
+            });
+            if (!cancelled && !(typeof document !== 'undefined' && document.hidden)) {
+                timer = window.setTimeout(pollHealth, 60000);
+            }
+        };
+
+        const handleVisibility = () => {
+            if (cancelled) return;
+            if (document.hidden) {
+                window.clearTimeout(timer);
+                timer = null;
+            } else {
+                window.clearTimeout(timer);
+                pollHealth();
+            }
+        };
+
+        pollHealth();
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', handleVisibility);
+        }
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+            if (typeof document !== 'undefined') {
+                document.removeEventListener('visibilitychange', handleVisibility);
+            }
+        };
+    }, [isLoginPage]);
 
     const handleLogout = () => {
         clearAuthToken();
@@ -439,6 +517,26 @@ function Navbar() {
                             >
                                 <RefreshCw size={17} />
                             </button>
+                            {(healthAlert.diskPaused || healthAlert.alerts.length > 0) && (
+                                <Link
+                                    to="/tasks"
+                                    className={`nav-alert-pill${healthAlert.diskPaused ? ' is-critical' : ''}`}
+                                    title={[
+                                        healthAlert.diskPaused
+                                            ? `磁盘熔断已暂停下载/订阅（剩余 ${healthAlert.diskInfo?.free_space_gb ?? '?'} GB / 阈值 ${healthAlert.diskInfo?.threshold_gb ?? '?'} GB）`
+                                            : null,
+                                        ...healthAlert.alerts.map((item) => item.message || item.title),
+                                    ].filter(Boolean).join('\n')}
+                                    onClick={() => setIsMenuOpen(false)}
+                                >
+                                    <AlertTriangle size={14} />
+                                    <span className="nav-alert-text">
+                                        {healthAlert.diskPaused
+                                            ? '磁盘熔断'
+                                            : `告警 ${healthAlert.alerts.length}`}
+                                    </span>
+                                </Link>
+                            )}
                             <Link to="/settings" className="nav-icon-link" title="系统设置" onClick={() => setIsMenuOpen(false)}>
                                 <Settings size={20} />
                             </Link>

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, Trash2, RefreshCcw, BarChart3 } from 'lucide-react';
-import { getBiOverview, saveBiSettings, logSafeError } from '../../api';
+import { getBiOverview, saveBiSettings, getApiErrorMessage, logSafeError } from '../../api';
+import { useToast } from '../../components/Toast';
 
 const CACHE_CATEGORY_LABELS = {
     remote_images: '远程图片',
@@ -37,6 +38,7 @@ export default function SettingsCacheTab({
     handleCacheWarmup,
     cacheWarming
 }) {
+    const { showToast } = useToast();
     const structuredMetrics = cacheStats?.structured?.metrics || {};
 
     // 数据看板的汇总时间属于运维信息，放在设置里；看板页面上不重复展示
@@ -73,9 +75,15 @@ export default function SettingsCacheTab({
         setBiRecalculating(true);
         try {
             const res = await getBiOverview(true);
+            if (res?.success === false) {
+                showToast(getApiErrorMessage(res, '数据看板重算失败'), 'error');
+                return;
+            }
             applyBiMeta(res?.data);
+            showToast('数据看板快照已重算完成', 'success');
         } catch (err) {
             logSafeError('BI recalculate failed', err);
+            showToast(getApiErrorMessage(err, '数据看板重算失败'), 'error');
         } finally {
             setBiRecalculating(false);
         }
@@ -89,12 +97,15 @@ export default function SettingsCacheTab({
             const res = await saveBiSettings({ refresh_mode: next });
             if (res?.success === false) {
                 setBiRefreshMode(prev);
+                showToast(getApiErrorMessage(res, '保存汇总频率失败'), 'error');
                 return;
             }
             applyBiMeta(res?.data?.snapshot);
+            showToast('汇总频率已更新', 'success');
         } catch (err) {
             logSafeError('BI refresh mode save failed', err);
             setBiRefreshMode(prev);
+            showToast(getApiErrorMessage(err, '保存汇总频率失败'), 'error');
         } finally {
             setBiModeSaving(false);
         }
@@ -240,7 +251,7 @@ export default function SettingsCacheTab({
                     </div>
                     <p className="control-help-text" style={{ marginTop: 10 }}>
                         汇总要扫全库并分页读取媒体库，约需十秒，所以默认每天只跑一次。
-                        看板读的是快照，**打开页面不会触发重算**，因此永远是秒开。
+                        看板读的是快照，<strong>打开页面不会触发重算</strong>，因此永远是秒开。
                         换频率后会立刻重算一次，避免等到下一个时刻。
                     </p>
                 </div>

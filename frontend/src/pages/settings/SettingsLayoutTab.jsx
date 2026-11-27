@@ -77,7 +77,7 @@ export default function SettingsLayoutTab({ cardWidth, onChangeLayout }) {
                             {[1, 2, 3, 4].map((item) => (
                                 <div key={item} className="preview-card-item">
                                     <div className="preview-poster-dummy">
-                                        <span>Poster #{item}</span>
+                                        <span>封面示例 {item}</span>
                                     </div>
                                     <div className="preview-card-text">
                                         <div className="dummy-line long"></div>

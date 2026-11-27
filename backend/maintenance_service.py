@@ -1,11 +1,13 @@
+import json
 import os
 import re
 import threading
 import time
 from datetime import datetime
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import javbus_path
+import qb_quiet_hours
 
 # 回填游标的日期格式：严格的 YYYY-MM-DD（时间戳等脏数据不算）
 _BACKFILL_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -14,6 +16,7 @@ _BACKFILL_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 class MaintenanceService:
     DAILY_MAINTENANCE_RUN_HOUR = 2
     DAILY_MAINTENANCE_CHECKPOINT_KEY = "daily_maintenance_last_success_date"
+    DISK_PAUSED_HASHES_KEY = "disk_guard_paused_hashes"
     BACKFILL_CURSOR_KEY = "translation_backfill_cursor"
     # 回填游标起点：从最新发行日期往回扫
     BACKFILL_CURSOR_START = "9999-12-31"
@@ -106,61 +109,169 @@ class MaintenanceService:
         except Exception as exc:
             self.logger.error("Space-emergency auto-delete failed: %s", self.safe_exception_label(exc))
 
+    def _load_disk_paused_hashes(self) -> List[str]:
+        try:
+            raw = self.db.get_config(self.DISK_PAUSED_HASHES_KEY)
+        except Exception:
+            return []
+        if isinstance(raw, str) and raw.strip():
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                return []
+        if not isinstance(raw, list):
+            return []
+        return [str(h).strip() for h in raw if str(h or "").strip()]
+
+    def _save_disk_paused_hashes(self, hashes: List[str]) -> None:
+        try:
+            self.db.set_config(self.DISK_PAUSED_HASHES_KEY, list(hashes))
+        except Exception as exc:
+            self.logger.warning(
+                "Failed to persist disk paused hashes: %s",
+                self.safe_exception_label(exc),
+            )
+
+    def _list_jav_torrents(self, session: Any, base_url: str) -> Optional[List[Dict[str, Any]]]:
+        """读取带 jav 标签的种子；若注入桩未实现 get_torrents 返回 None。"""
+        getter = getattr(self.qb_api, "get_torrents", None)
+        if not callable(getter):
+            return None
+        try:
+            items = getter(session, base_url, tag="jav")
+        except TypeError:
+            items = getter(session, base_url)
+        if not isinstance(items, list):
+            return []
+        return [item for item in items if isinstance(item, dict)]
+
+    def _pause_jav_torrents_for_disk(self, session: Any, base_url: str) -> List[str]:
+        """仅暂停带 jav 标签的活跃种子并记录快照，避免误伤 MoviePilot 与手动暂停项。"""
+        torrents = self._list_jav_torrents(session, base_url)
+        if torrents is None:
+            return []
+        active_hashes = [
+            str(t.get("hash") or "").strip()
+            for t in torrents
+            if str(t.get("hash") or "").strip()
+            and str(t.get("state") or "").strip().lower() not in qb_quiet_hours.IDLE_STATES
+        ]
+        if not active_hashes:
+            self._save_disk_paused_hashes([])
+            return []
+        if self.qb_api.pause_torrents(session, base_url, hashes=active_hashes):
+            self._save_disk_paused_hashes(active_hashes)
+            return active_hashes
+        return []
+
+    def _resume_jav_torrents_for_disk(self, session: Any, base_url: str) -> List[str]:
+        """磁盘恢复时只恢复自己暂停的 jav 种子（无快照则仅限 jav 种子），绝不 resume('all')。"""
+        saved_hashes = self._load_disk_paused_hashes()
+        torrents = self._list_jav_torrents(session, base_url)
+        if saved_hashes:
+            if torrents is not None:
+                alive = {str(t.get("hash") or "").strip() for t in torrents if t.get("hash")}
+                targets = [h for h in saved_hashes if h in alive]
+            else:
+                targets = saved_hashes
+        elif torrents is not None:
+            targets = [
+                str(t.get("hash") or "").strip()
+                for t in torrents
+                if str(t.get("hash") or "").strip()
+            ]
+        else:
+            targets = []
+
+        if targets:
+            if self.qb_api.resume_torrents(session, base_url, hashes=targets):
+                self._save_disk_paused_hashes([])
+                return targets
+            return []
+
+        if saved_hashes:
+            self._save_disk_paused_hashes([])
+        return []
+
     def check_disk_space_logic(self, trigger_source: str = "auto") -> None:
         try:
             session, base_url = self.get_qb_session()
-            if session:
-                state = self.qb_api.get_server_state(session, base_url)
-                free_space = state.get("free_space_on_disk", 0)
-                threshold_bytes = self.get_disk_threshold_bytes()
-
-                self.logger.debug(
-                    "[%s] Disk check: available %.2fGB / threshold %.2fGB",
-                    trigger_source,
-                    free_space / (1024**3),
-                    threshold_bytes / (1024**3),
-                )
-
-                paused = self.get_subscription_paused()
-                if free_space < threshold_bytes and free_space > 0:
-                    # 优先尝试自动删除已看片腾出空间，再决定是否暂停下载
-                    self._space_emergency_auto_delete()
-                    # 重新读取空间（删除后可能已恢复）
-                    try:
-                        state = self.qb_api.get_server_state(session, base_url)
-                        free_space = state.get("free_space_on_disk", 0)
-                    except Exception:
-                        pass
-                    if free_space < threshold_bytes and free_space > 0:
-                        if not paused:
-                            self.logger.warning(
-                                "Disk space is low (%.2f GB < %.0f GB); pausing download tasks.",
-                                free_space / (1024**3),
-                                threshold_bytes / (1024**3),
-                            )
-                            self.set_subscription_paused(True)
-                            self.qb_api.pause_torrents(session, base_url, hashes="all")
-                else:
-                    if paused and free_space >= threshold_bytes:
-                        self.logger.info(
-                            "Disk space recovered (%.2f GB >= %.0f GB); resuming downloads.",
-                            free_space / (1024**3),
-                            threshold_bytes / (1024**3),
-                        )
-                        self.set_subscription_paused(False)
-                        self.qb_api.resume_torrents(session, base_url, hashes="all")
-                    elif trigger_source == "manual" and not paused:
-                        self.qb_api.resume_torrents(session, base_url, hashes="all")
-
+            if not session:
                 if trigger_source == "auto":
-                    self.task_registry.mark_success(
+                    self.task_registry.mark_heartbeat(
                         "disk_space_monitor_task",
                         summary={
-                            "free_space_gb": round(free_space / (1024**3), 2),
-                            "threshold_gb": round(threshold_bytes / (1024**3), 2),
+                            "qb_connected": False,
                             "paused": self.get_subscription_paused(),
                         },
                     )
+                return
+
+            state = self.qb_api.get_server_state(session, base_url)
+            free_space = state.get("free_space_on_disk", 0)
+            threshold_bytes = self.get_disk_threshold_bytes()
+
+            self.logger.debug(
+                "[%s] Disk check: available %.2fGB / threshold %.2fGB",
+                trigger_source,
+                free_space / (1024**3),
+                threshold_bytes / (1024**3),
+            )
+
+            paused = self.get_subscription_paused()
+            if free_space < threshold_bytes and free_space > 0:
+                # 优先尝试自动删除已看片腾出空间，再决定是否暂停下载
+                self._space_emergency_auto_delete()
+                # 重新读取空间（删除后可能已恢复）
+                try:
+                    state = self.qb_api.get_server_state(session, base_url)
+                    free_space = state.get("free_space_on_disk", 0)
+                except Exception:
+                    pass
+                if free_space < threshold_bytes and free_space > 0:
+                    if not paused:
+                        self.logger.warning(
+                            "Disk space is low (%.2f GB < %.0f GB); pausing jav download tasks.",
+                            free_space / (1024**3),
+                            threshold_bytes / (1024**3),
+                        )
+                        self.set_subscription_paused(True)
+                        self._pause_jav_torrents_for_disk(session, base_url)
+            else:
+                quiet_active = qb_quiet_hours.is_active_now(self.db)
+                if paused and free_space >= threshold_bytes:
+                    self.set_subscription_paused(False)
+                    if quiet_active:
+                        # 静默窗口内只解除订阅熔断、不恢复种子，避免与 qb_quiet_hours 打架
+                        self._save_disk_paused_hashes([])
+                        self.logger.info(
+                            "Disk space recovered (%.2f GB >= %.0f GB) during quiet hours; "
+                            "cleared pause state without resuming torrents.",
+                            free_space / (1024**3),
+                            threshold_bytes / (1024**3),
+                        )
+                    else:
+                        self.logger.info(
+                            "Disk space recovered (%.2f GB >= %.0f GB); resuming jav downloads.",
+                            free_space / (1024**3),
+                            threshold_bytes / (1024**3),
+                        )
+                        self._resume_jav_torrents_for_disk(session, base_url)
+                elif trigger_source == "manual" and not paused:
+                    if quiet_active:
+                        self.logger.info("Manual disk check during quiet hours; skipping torrent resume.")
+                    else:
+                        self._resume_jav_torrents_for_disk(session, base_url)
+
+            if trigger_source == "auto":
+                self.task_registry.mark_success(
+                    "disk_space_monitor_task",
+                    summary={
+                        "free_space_gb": round(free_space / (1024**3), 2),
+                        "threshold_gb": round(threshold_bytes / (1024**3), 2),
+                        "paused": self.get_subscription_paused(),
+                    },
+                )
 
         except Exception as e:
             self.logger.error("Disk space check failed: %s", self.safe_exception_label(e))

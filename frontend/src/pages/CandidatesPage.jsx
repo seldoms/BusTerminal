@@ -14,6 +14,7 @@ import { Link } from 'react-router-dom';
 import { getApiErrorMessage, getProxyImageUrl, logSafeError, movieApi } from '../api';
 import ContentContainer from '../components/ContentContainer';
 import { useToast } from '../components/Toast';
+import { CLEANUP_SOURCE_LABELS, DECISION_ACTOR_LABELS, CLEANUP_REASON_LABELS, labelOf } from '../utils/displayLabels';
 import './CandidatesPage.css';
 
 const PAGE_SIZE = 50;
@@ -270,8 +271,6 @@ function CandidateRow({ candidate, busy, decision, onDecision, onReasonChange, o
         icon: Film,
     };
     const Icon = meta.icon;
-    const payload = candidate.payload && typeof candidate.payload === 'object' ? candidate.payload : {};
-    const rules = Array.isArray(payload.matched_rules) ? payload.matched_rules : [];
     const avatar = candidate.subject_profile?.avatar;
     const isPending = candidate.status === 'candidate';
 
@@ -292,20 +291,20 @@ function CandidateRow({ candidate, busy, decision, onDecision, onReasonChange, o
 
             <div className="candidate-body">
                 <div className="candidate-title-row">
-                    <h2>{candidate.subject_name || candidate.source_title || candidate.subject_id}</h2>
+                    <h2>{candidate.subject_name || candidate.source_title || '未命名候选'}</h2>
                     <span className={`candidate-status status-${candidate.status}`}>{statusLabel(candidate.status)}</span>
                 </div>
                 <div className="candidate-meta">
                     <span>{meta.label}</span>
-                    <span>{candidate.source || '未知来源'}</span>
+                    <span>{labelOf(CLEANUP_SOURCE_LABELS, candidate.source, '未知来源')}</span>
                     {candidate.source_movie_id && <span>{candidate.source_movie_id}</span>}
                     <span>置信度 {formatConfidence(candidate.confidence)}</span>
                 </div>
-                <p className="candidate-reason">{candidate.reason || '未提供原因'}</p>
-                {rules.length > 0 && (
-                    <div className="candidate-rules">
-                        {rules.map(rule => <span key={rule}>{rule}</span>)}
-                    </div>
+                <p className="candidate-reason">{labelOf(CLEANUP_REASON_LABELS, candidate.reason, '未提供原因')}</p>
+                {candidate.decision_reason && (
+                    <p className="candidate-reason">
+                        {labelOf(DECISION_ACTOR_LABELS, candidate.decision_actor, '手动处理')}：{candidate.decision_reason}
+                    </p>
                 )}
 
                 {decision && (

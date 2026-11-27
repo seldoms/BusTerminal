@@ -8,13 +8,25 @@ import { getListCache, setListCache } from './listCache';
 const HOVER_DELAY_MS = 120;
 // 同时最多两个预取，防止连续划过把后端抓取压满
 const MAX_CONCURRENT = 2;
+// 与 listCache 保持一致的 5 分钟 TTL，避免缓存过期后预取永久失效
+const PREFETCH_TTL_MS = 5 * 60 * 1000;
 
 const timers = new Map();
-const fetched = new Set();
+const fetched = new Map();
 let inflight = 0;
 
+const hasFreshPrefetch = (key) => {
+    const ts = fetched.get(key);
+    if (!ts) return false;
+    if (Date.now() - ts > PREFETCH_TTL_MS) {
+        fetched.delete(key);
+        return false;
+    }
+    return true;
+};
+
 const runPrefetch = async (key, fetcher) => {
-    if (fetched.has(key) || inflight >= MAX_CONCURRENT) return;
+    if (hasFreshPrefetch(key) || inflight >= MAX_CONCURRENT) return;
     inflight += 1;
     try {
         const response = await fetcher();
@@ -25,7 +37,7 @@ const runPrefetch = async (key, fetcher) => {
                 hasMore: true,
                 scrollY: 0,
             });
-            fetched.add(key);
+            fetched.set(key, Date.now());
         }
     } catch {
         // 预取是纯优化，失败不影响正常点击
@@ -35,11 +47,11 @@ const runPrefetch = async (key, fetcher) => {
 };
 
 export function scheduleListPrefetch(cacheKey, fetcher) {
-    if (!cacheKey || typeof fetcher !== 'function' || timers.has(cacheKey) || fetched.has(cacheKey)) {
+    if (!cacheKey || typeof fetcher !== 'function' || timers.has(cacheKey) || hasFreshPrefetch(cacheKey)) {
         return;
     }
     if (getListCache(cacheKey)) {
-        fetched.add(cacheKey);
+        fetched.set(cacheKey, Date.now());
         return;
     }
     timers.set(cacheKey, setTimeout(() => {

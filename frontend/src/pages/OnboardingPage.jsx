@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { onboardingApi, getApiErrorMessage, logSafeError } from '../api';
 import { useToast } from '../components/Toast';
+import { DATABASE_TABLE_LABELS, labelOf } from '../utils/displayLabels';
 import {
     CAPABILITY_DOMAINS,
     STEP_CAPABILITIES,
@@ -57,6 +58,8 @@ const EMPTY_FORM = {
     delivery_folder: '',
     auto_download_daily_limit: 3,
     preferred_resolution: '1080P',
+    jable_hot_periods: ['today', 'week', 'month'],
+    jable_hot_items_per_period: 30,
     auto_download_enabled: false,
     auto_subscribe_enabled: false,
     jable_hot_auto_download: false,
@@ -354,6 +357,8 @@ export default function OnboardingPage() {
                 delivery_folder: form.delivery_folder,
                 auto_download_daily_limit: Number(form.auto_download_daily_limit),
                 preferred_resolution: form.preferred_resolution,
+                jable_hot_periods: form.jable_hot_periods,
+                jable_hot_items_per_period: Number(form.jable_hot_items_per_period),
                 auto_download_enabled: !!form.auto_download_enabled,
                 auto_subscribe_enabled: !!form.auto_subscribe_enabled,
                 jable_hot_auto_download: !!form.jable_hot_auto_download,
@@ -387,6 +392,26 @@ export default function OnboardingPage() {
             setSaving(false);
         }
     }, [form, navigate, showToast]);
+
+    // 跳过引导：只写完成标记，不写任何配置键，全部沿用出厂默认；
+    // 之后所有策略都能在设置页随时改。
+    const handleSkip = useCallback(async () => {
+        setSaving(true);
+        try {
+            const res = await onboardingApi.apply({ completed: true });
+            if (!res?.success) {
+                showToast(`跳过失败：${(res?.errors || []).join(', ') || '参数不合法'}`, 'error');
+                return;
+            }
+            navigate('/', { replace: true });
+            window.location.reload();
+        } catch (err) {
+            logSafeError('Onboarding skip failed', err);
+            showToast(getApiErrorMessage(err, '跳过失败'), 'error');
+        } finally {
+            setSaving(false);
+        }
+    }, [navigate, showToast]);
 
     const keywordList = useMemo(
         () => String(form.block_keywords_text || '')
@@ -719,6 +744,44 @@ export default function OnboardingPage() {
                                 checked={form.jable_hot_auto_download}
                                 onChange={(v) => setField('jable_hot_auto_download', v)}
                             />
+                            <Field label="热门榜单周期" hint="可跳过，之后在设置页随时改；至少保留一榜">
+                                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                                    {[['today', '日榜'], ['week', '周榜'], ['month', '月榜']].map(([value, label]) => {
+                                        const current = Array.isArray(form.jable_hot_periods)
+                                            ? form.jable_hot_periods
+                                            : ['today', 'week', 'month'];
+                                        const selected = current.includes(value);
+                                        return (
+                                            <button
+                                                key={value}
+                                                type="button"
+                                                className={`btn ${selected ? 'btn-primary' : 'btn-secondary'}`}
+                                                style={{ minHeight: 30, padding: '0 14px' }}
+                                                aria-pressed={selected}
+                                                onClick={() => {
+                                                    if (selected && current.length === 1) return;
+                                                    setField(
+                                                        'jable_hot_periods',
+                                                        selected ? current.filter((p) => p !== value) : [...current, value]
+                                                    );
+                                                }}
+                                            >
+                                                {label}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </Field>
+                            <Field label="每榜抓取条数" hint="默认 30 条">
+                                <input
+                                    className="ob-input"
+                                    type="number"
+                                    min={1}
+                                    max={100}
+                                    value={form.jable_hot_items_per_period}
+                                    onChange={(e) => setField('jable_hot_items_per_period', e.target.value)}
+                                />
+                            </Field>
                         </section>
                     </>
                 )}
@@ -869,7 +932,7 @@ export default function OnboardingPage() {
                                     <div className="ob-dbcheck-counts">
                                         {Object.entries(dbCheck.counts).map(([table, count]) => (
                                             <div key={table} className="ob-dbcheck-count">
-                                                <span>{table}</span>
+                                                <span>{labelOf(DATABASE_TABLE_LABELS, table, '其他数据表')}</span>
                                                 <strong>{Number(count).toLocaleString()}</strong>
                                             </div>
                                         ))}
@@ -880,7 +943,7 @@ export default function OnboardingPage() {
                                 )}
                                 {(dbCheck.errors || []).length > 0 && (
                                     <div className="ob-alert error">
-                                        <span>部分表统计失败：{dbCheck.errors.join('; ')}</span>
+                                        <span>部分数据表暂时无法统计</span>
                                     </div>
                                 )}
                             </div>
@@ -894,7 +957,7 @@ export default function OnboardingPage() {
                         <h3>下载完成后的入库闭环</h3>
                         <div className="ob-alert info">
                             <span>
-                                这一段由 <code>amane</code> 执行。开启后系统会<strong>实际写文件、改名、移动目录</strong>，
+                                这一段由媒体工具执行。开启后系统会<strong>实际写文件、改名、移动目录</strong>，
                                 建议先留一两个测试任务确认链路无误再全开。
                             </span>
                         </div>
@@ -964,14 +1027,25 @@ export default function OnboardingPage() {
             </main>
 
             <footer className="ob-footer">
-                <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
-                    disabled={stepIndex === 0 || saving}
-                >
-                    上一步
-                </button>
+                <div className="ob-footer-left">
+                    <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
+                        disabled={stepIndex === 0 || saving}
+                    >
+                        上一步
+                    </button>
+                    <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={handleSkip}
+                        disabled={saving}
+                        title="跳过引导，按出厂默认直接进入系统；策略以后在设置页随时改"
+                    >
+                        跳过引导
+                    </button>
+                </div>
                 <div className="ob-footer-right">
                     <button
                         type="button"

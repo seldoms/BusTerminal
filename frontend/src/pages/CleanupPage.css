@@ -121,6 +121,27 @@
 .cleanup-actions { align-self: center; gap: 8px; }
 .cleanup-command { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; font: inherit; font-size: 13px; cursor: pointer; }
 .cleanup-command.primary { border-color: var(--primary); background: var(--primary); color: #fff; }
+.cleanup-command.danger { border-color: #d45454; background: #d45454; color: #fff; }
+.cleanup-command:disabled { cursor: not-allowed; opacity: 0.5; }
+.cleanup-row.selected { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 6%, transparent); }
+.cleanup-row-select { display: grid; place-items: center; gap: 2px; width: 100%; height: 100%; cursor: pointer; }
+.cleanup-row-select input { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); }
+.cleanup-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-secondary); }
+.cleanup-select-all { display: inline-flex; align-items: center; gap: 7px; color: var(--text-secondary); font-size: 13px; cursor: pointer; }
+.cleanup-select-all input { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); }
+.cleanup-selected-count { color: var(--text-secondary); font-size: 13px; }
+.cleanup-confirm { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; padding: 20px; background: rgba(0, 0, 0, 0.45); }
+.cleanup-confirm-card { width: min(520px, 100%); padding: 22px; border: 1px solid #d45454; border-radius: 10px; background: var(--bg-primary); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22); }
+.cleanup-confirm-title { display: flex; align-items: center; gap: 8px; color: #d45454; font-size: 16px; font-weight: 600; }
+.cleanup-confirm-scope { margin: 12px 0; padding: 10px 12px; border-radius: 6px; background: var(--bg-secondary); color: var(--text-primary); font-size: 12px; line-height: 1.5; }
+.cleanup-confirm-samples { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px; }
+.cleanup-confirm-sample { padding: 2px 7px; border: 1px solid var(--border-color); border-radius: 4px; }
+.cleanup-confirm-field { display: block; margin-top: 14px; color: var(--text-secondary); font-size: 12px; }
+.cleanup-confirm-field > span { display: block; margin-bottom: 6px; }
+.cleanup-confirm-field strong { color: #d45454; }
+.cleanup-confirm-field input { width: 100%; height: 38px; padding: 0 10px; border: 1px solid var(--border-color); border-radius: 6px; outline: 0; background: var(--bg-secondary); color: var(--text-primary); font: inherit; font-size: 13px; }
+.cleanup-confirm-field input:focus { border-color: #d45454; }
+.cleanup-confirm-actions { display: flex; gap: 10px; margin-top: 18px; }
 .cleanup-decision-form { gap: 8px; margin-top: 12px; }
 .cleanup-decision-form input { width: min(520px, 100%); min-width: 0; height: 38px; padding: 0 10px; border: 1px solid var(--border-color); border-radius: 6px; outline: 0; background: var(--bg-secondary); color: var(--text-primary); font: inherit; font-size: 13px; }
 .cleanup-decision-form input:focus { border-color: var(--primary); }
@@ -133,6 +154,9 @@
     .cleanup-row { grid-template-columns: 40px minmax(0, 1fr); gap: 10px; }
     .cleanup-visual { width: 40px; height: 40px; }
     .cleanup-actions { grid-column: 2; flex-wrap: wrap; }
+    .cleanup-batch-bar { gap: 8px; }
+    .cleanup-select-all { flex: 1 1 100%; }
+    .cleanup-confirm-actions { flex-wrap: wrap; }
     .cleanup-decision-form { align-items: stretch; flex-wrap: wrap; }
     .cleanup-decision-form input { flex: 1 1 100%; width: 100%; }
     .cleanup-filters { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; width: 100%; }

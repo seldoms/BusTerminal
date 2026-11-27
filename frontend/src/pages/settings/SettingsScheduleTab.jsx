@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Clock, Plus, RotateCcw, Save, X } from 'lucide-react';
 import { getScrapeSchedule, saveScrapeSchedule } from '../../api';
 import { useToast } from '../../components/Toast';
+import ScheduleTimeline from './ScheduleTimeline';
 
 // 秒 → 「4 小时」这种人话，用于「实际生效」提示和错值排查。
 const formatDuration = (seconds) => {
@@ -19,7 +20,7 @@ const toSeconds = (value, unit) => {
     return (Number(value) || 0) * factor;
 };
 
-export default function SettingsScheduleTab() {
+export default function SettingsScheduleTab({ onNavigate }) {
     const { showToast } = useToast();
     const [items, setItems] = useState([]);
     const [timesDraft, setTimesDraft] = useState({});
@@ -72,8 +73,17 @@ export default function SettingsScheduleTab() {
     const handleSave = async () => {
         setSaving(true);
         try {
-            const data = await saveScrapeSchedule(payload);
-            const list = Array.isArray(data?.items) ? data.items : [];
+            const res = await saveScrapeSchedule(payload);
+            if (res?.success === false) {
+                const errs = Array.isArray(res.errors) && res.errors.length
+                    ? res.errors.join('；')
+                    : (res.message || '保存抓取节奏失败');
+                showToast(`保存失败：${errs}`, 'error');
+                return;
+            }
+            const list = Array.isArray(res?.data?.items)
+                ? res.data.items
+                : (Array.isArray(res?.items) ? res.items : []);
             if (list.length) {
                 setItems(list);
                 setTimesDraft(
@@ -98,7 +108,8 @@ export default function SettingsScheduleTab() {
     if (loading) {
         return (
             <div className="settings-tab-pane">
-                <div className="settings-card">
+                <ScheduleTimeline onNavigate={onNavigate} />
+                <div className="settings-card" style={{ marginTop: 16 }}>
                     <div className="card-body">正在读取抓取节奏…</div>
                 </div>
             </div>
@@ -107,7 +118,11 @@ export default function SettingsScheduleTab() {
 
     return (
         <div className="settings-tab-pane">
-            <div className="settings-card">
+            {/* 一天中的任务表：定点任务画在 24 小时刻度上，周期任务列在下方。
+                数据来自 /api/system/schedule-overview，不在这里维护第二份清单。 */}
+            <ScheduleTimeline onNavigate={onNavigate} />
+
+            <div className="settings-card" style={{ marginTop: 16 }}>
                 <div className="card-body">
                     <div className="schedule-header">
                         <div>

@@ -1,16 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
     AlertTriangle,
     CheckCircle2,
     Clock3,
     Database,
+    HardDrive,
     PlayCircle,
     RefreshCw,
     RotateCcw,
     ServerOff,
+    Trash2,
+    UserCheck,
 } from 'lucide-react';
 import { getApiErrorMessage, logSafeError, movieApi } from '../api';
 import ContentContainer from '../components/ContentContainer';
+import { TASK_CATEGORY_LABELS, TASK_TYPE_LABELS, ERROR_SUMMARY_LABELS, labelOf } from '../utils/displayLabels';
 import './TasksPage.css';
 
 const STATUS_OPTIONS = [
@@ -23,6 +28,7 @@ const STATUS_OPTIONS = [
 function TasksPage() {
     const [taskStatus, setTaskStatus] = useState({ tasks: [] });
     const [externalTasks, setExternalTasks] = useState([]);
+    const [healthDeps, setHealthDeps] = useState(null);
     const [status, setStatus] = useState('all');
     const [loading, setLoading] = useState(true);
     const [errors, setErrors] = useState({});
@@ -33,9 +39,10 @@ function TasksPage() {
         setLoading(true);
         setErrors({});
         const params = status === 'all' ? { limit: 100 } : { status, limit: 100 };
-        const [statusResult, externalResult] = await Promise.allSettled([
+        const [statusResult, externalResult, depsResult] = await Promise.allSettled([
             movieApi.getTaskStatus(),
             movieApi.getExternalTasks(params),
+            movieApi.getHealthDeps(),
         ]);
         if (requestSeq !== requestSeqRef.current) return;
 
@@ -54,6 +61,12 @@ function TasksPage() {
             const reason = externalResult.status === 'rejected' ? externalResult.reason : externalResult.value;
             logSafeError('External task queue load failed:', reason);
             nextErrors.external = getApiErrorMessage(reason, '持久化任务加载失败');
+        }
+
+        if (depsResult.status === 'fulfilled' && depsResult.value?.success) {
+            setHealthDeps(depsResult.value);
+        } else if (depsResult.status === 'rejected') {
+            logSafeError('Health deps load failed:', depsResult.reason);
         }
         setErrors(nextErrors);
         setLoading(false);
@@ -81,6 +94,10 @@ function TasksPage() {
     }, [taskStatus]);
 
     const registryTasks = Array.isArray(taskStatus.tasks) ? taskStatus.tasks : [];
+    const diskTask = registryTasks.find(task => task.name === 'disk_space_monitor_task');
+    const diskSummary = diskTask?.last_summary || null;
+    const isDiskPaused = Boolean(diskSummary?.paused);
+    const healthAlerts = Array.isArray(healthDeps?.alerts) ? healthDeps.alerts : [];
 
     return (
         <div className="tasks-page">
@@ -91,6 +108,12 @@ function TasksPage() {
                         <p>后台任务与离线服务重试状态</p>
                     </div>
                     <div className="tasks-header-actions">
+                        <Link to="/candidates" className="task-link-button">
+                            <UserCheck size={15} /> 关注候选
+                        </Link>
+                        <Link to="/cleanup" className="task-link-button">
+                            <Trash2 size={15} /> 已看清理
+                        </Link>
                         <button
                             type="button"
                             className="task-icon-button"
@@ -103,6 +126,43 @@ function TasksPage() {
                         </button>
                     </div>
                 </header>
+
+                {isDiskPaused && (
+                    <div className="task-alert-card is-critical" role="alert">
+                        <div className="task-alert-main">
+                            <HardDrive size={18} />
+                            <div>
+                                <strong>磁盘空间低于阈值，已触发熔断暂停</strong>
+                                <p>
+                                    当前剩余 {diskSummary?.free_space_gb ?? '?'} GB，低于阈值 {diskSummary?.threshold_gb ?? '?'} GB，
+                                    自动下载与订阅已暂停，请先释放磁盘空间或调整阈值。
+                                </p>
+                            </div>
+                        </div>
+                        <div className="task-alert-actions">
+                            <Link to="/cleanup" className="task-link-button">清理已看影片</Link>
+                            <Link to="/downloads" className="task-link-button">查看下载</Link>
+                        </div>
+                    </div>
+                )}
+
+                {healthAlerts.length > 0 && (
+                    <div className="task-alert-card is-warning" role="alert">
+                        <div className="task-alert-main">
+                            <AlertTriangle size={18} />
+                            <div>
+                                <strong>辅助服务健康告警（{healthAlerts.length} 项）</strong>
+                                <ul className="task-alert-list">
+                                    {healthAlerts.map((alert) => (
+                                        <li key={alert.key || alert.message}>
+                                            {alert.message || alert.title}
+                                        </li>
+                                    ))}
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
+                )}
 
                 <section className="task-summary" aria-label="任务统计">
                     <SummaryItem icon={PlayCircle} label="运行中" value={summary.running} />
@@ -187,20 +247,22 @@ function RegistryTaskRow({ task }) {
             </div>
             <div className="task-body">
                 <div className="task-title-row">
-                    <h3>{task.description || task.name}</h3>
+                    <h3>{task.description || labelOf(TASK_TYPE_LABELS, task.name, '未命名任务')}</h3>
                     <span className={`task-status status-${task.status || 'registered'}`}>
                         {statusLabel(task.status)}
                     </span>
                 </div>
                 <div className="task-meta">
-                    <span>{task.category || 'background'}</span>
-                    {task.interval && <span>{task.interval}</span>}
+                    <span>{labelOf(TASK_CATEGORY_LABELS, task.category, '后台任务')}</span>
+                    {task.interval && <span>{intervalLabel(task.interval)}</span>}
                     {task.last_success_at && <span>最近成功 {formatDate(task.last_success_at)}</span>}
                 </div>
                 {retryCount > 0 && (
                     <p className="task-error-text">
                         连续失败 {retryCount} 次
-                        {task.last_error?.message ? `：${task.last_error.message}` : '，后台仍会按计划重试'}
+                        {task.last_error?.message
+                            ? `：${labelOf(ERROR_SUMMARY_LABELS, task.last_error.message, '后台将自动重试')}`
+                            : '，后台仍会按计划重试'}
                     </p>
                 )}
                 {recoveredCount > 0 && retryCount === 0 && (
@@ -232,7 +294,7 @@ function ExternalTaskRow({ task }) {
                     <span>更新于 {formatDate(task.updated_at)}</span>
                 </div>
                 {task.last_error && task.status !== 'completed' && (
-                    <p className="task-error-text">最近错误：{task.last_error}</p>
+                    <p className="task-error-text">最近错误：{labelOf(ERROR_SUMMARY_LABELS, task.last_error, '任务执行失败，后台将自动重试')}</p>
                 )}
                 {task.next_retry_at && (
                     <p className="task-next-retry"><Clock3 size={14} /> 下次重试 {formatDate(task.next_retry_at)}</p>
@@ -249,11 +311,16 @@ function ExternalTaskRow({ task }) {
 }
 
 function taskTypeLabel(value) {
-    const labels = {
-        jellyfin_automation_sync: 'Jellyfin 自动化同步',
-        actress_metadata: '演员元数据补全',
-    };
-    return labels[value] || String(value || '外部任务').replaceAll('_', ' ');
+    return labelOf(TASK_TYPE_LABELS, value, '外部服务任务');
+}
+
+function intervalLabel(value) {
+    if (!value) return '';
+    return {
+        '6h': '每 6 小时',
+        '30m': '每 30 分钟',
+        daily: '每天',
+    }[value] || '定时执行';
 }
 
 function statusLabel(value) {
@@ -268,7 +335,7 @@ function statusLabel(value) {
         needs_attention: '需人工处理',
         completed: '已完成',
     };
-    return labels[value] || value || '未知';
+    return labelOf(labels, value, '未知状态');
 }
 
 function formatDate(value) {

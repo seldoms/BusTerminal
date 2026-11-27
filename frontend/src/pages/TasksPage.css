@@ -131,6 +131,71 @@
     color: var(--text-primary);
 }
 
+.task-alert-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 16px;
+    padding: 12px 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    background: rgba(245, 158, 11, 0.1);
+    color: var(--text-primary);
+}
+
+.task-alert-card.is-critical {
+    border-color: rgba(212, 84, 84, 0.55);
+    background: rgba(212, 84, 84, 0.12);
+}
+
+.task-alert-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    flex: 1;
+    min-width: 240px;
+}
+
+.task-alert-card.is-critical .task-alert-main > svg {
+    color: #d45454;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.task-alert-card.is-warning .task-alert-main > svg {
+    color: #f59e0b;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.task-alert-main strong {
+    display: block;
+    font-size: 14px;
+    margin-bottom: 4px;
+}
+
+.task-alert-main p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.task-alert-list {
+    margin: 4px 0 0;
+    padding-left: 18px;
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.task-alert-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
 .task-banner button {
     border: 0;
     background: transparent;

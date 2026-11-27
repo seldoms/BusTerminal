@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ShieldAlert, RefreshCw, Loader2 } from 'lucide-react';
 import { getJellyfinLibraries, getApiErrorMessage, logSafeError } from '../../api';
+import { JELLYFIN_LIBRARY_TYPE_LABELS, labelOf } from '../../utils/displayLabels';
 import SecretInput from './SecretInput';
 
 // 与后端 jellyfin_delete_guard 的确认短语保持一致
@@ -77,7 +78,7 @@ export default function SettingsJellyfinTab({ sysConfig, handleSysChange }) {
         <div className="settings-tab-pane">
             <div className="settings-card">
                 <div className="card-body">
-                    <div className="jellyfin-compact-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
+                    <div className="jellyfin-compact-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '20px' }}>
                         {/* 左列：连接配置与自动化开关 */}
                         <div className="jellyfin-col-left">
                             <div className="form-group">
@@ -114,7 +115,7 @@ export default function SettingsJellyfinTab({ sysConfig, handleSysChange }) {
                                             {(libraries || []).map(lib => (
                                                 <option key={lib.id || lib.name} value={lib.name}>
                                                     {lib.name}
-                                                    {lib.type ? ` · ${lib.type}` : ''}
+                                                    {lib.type ? ` · ${labelOf(JELLYFIN_LIBRARY_TYPE_LABELS, lib.type, '其他类型')}` : ''}
                                                 </option>
                                             ))}
                                             {/* 拉取失败或库里都没有时，仍允许手填，避免把用户卡死 */}
@@ -246,7 +247,7 @@ export default function SettingsJellyfinTab({ sysConfig, handleSysChange }) {
                                 <div className="setting-control-group flex-1" style={{ marginBottom: 0 }}>
                                     <div className="control-label-row">
                                         <label className="control-label">定时清理时间</label>
-                                        <span className="control-value-badge">凌晨 {sysConfig.cleanup_run_hour || 3}:00 点</span>
+                                        <span className="control-value-badge">凌晨 {sysConfig.cleanup_run_hour ?? 3}:00 点</span>
                                     </div>
                                     <div className="slider-wrapper">
                                         <input
@@ -254,7 +255,7 @@ export default function SettingsJellyfinTab({ sysConfig, handleSysChange }) {
                                             min={0}
                                             max={23}
                                             step={1}
-                                            value={sysConfig.cleanup_run_hour || 3}
+                                            value={sysConfig.cleanup_run_hour ?? 3}
                                             onChange={(e) => handleSysChange('cleanup_run_hour', Number(e.target.value))}
                                             className="settings-slider"
                                         />

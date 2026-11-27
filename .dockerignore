@@ -2,9 +2,15 @@
 .github
 .vscode
 .venv
+.workbuddy
+.agents
 __pycache__
 *.py[cod]
 *.log
+.pytest-tmp
+.pytest_cache
+.tmp_pytest
+.tmp_probe
 
 .env
 .env.*
@@ -18,21 +24,33 @@ backend/*_config.ini
 data
 downloads
 qb_data
+pg_data
+pgdata
+wb-web
+_openapi.json
 backend/data
 backend/movies.db
 backend/*.db
+backend/debug_output.txt
+backend/test_*.py
+backend/conftest.py
 backend/cover_cache
 **/cover_cache
 movies.db
 *.db
-*.backup
+*.db-shm
+*.db-wal
+*.bak*
+*.backup*
 *.tar
 *.zip
 
+docs
+scripts
+site
+
 frontend/node_modules
-# 原 Dockerfile 在镜像内构建前端，故排除 dist；Dockerfile.release 直接复用宿主构建产物，这里放开
 frontend/dist
-!frontend/dist
 frontend/build
 frontend/.npm
 frontend/android

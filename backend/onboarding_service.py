@@ -299,6 +299,7 @@ class OnboardingService:
             # 下载习惯
             "disk_threshold_gb", "seeding_time_limit_min", "delivery_folder",
             "auto_download_daily_limit", "preferred_resolution", "jable_hot_auto_download",
+            "jable_hot_periods", "jable_hot_items_per_period",
             "auto_download_enabled", "auto_subscribe_enabled", "automation_mode",
             # 屏蔽与缓存
             BLOCK_KEYWORDS_KEY, "cache_size_limit_gb",
@@ -434,6 +435,7 @@ class OnboardingService:
             "seeding_time_limit_min": (0, None),
             "cache_size_limit_gb": (0.1, 1000),
             "auto_download_daily_limit": (-1, None),
+            "jable_hot_items_per_period": (1, 100),
             "movie_detail_cache_ttl_hours": (1, 720),
             "discovery_cache_ttl_hours": (1, 720),
         }
@@ -450,6 +452,17 @@ class OnboardingService:
             if maximum is not None and number > maximum:
                 errors.append(f"{key}_above_max")
 
+        if "jable_hot_periods" in payload:
+            periods = payload.get("jable_hot_periods")
+            if (
+                not isinstance(periods, (list, tuple))
+                or not periods
+                or any(item not in {"today", "week", "month"} for item in periods)
+            ):
+                errors.append("jable_hot_periods_invalid")
+        if "preferred_resolution" in payload:
+            if payload.get("preferred_resolution") not in {"1080P", "4K", "720P"}:
+                errors.append("preferred_resolution_unsupported")
         if str(payload.get("automation_mode") or "").strip():
             if payload.get("automation_mode") not in {"off", "suggest", "auto_approve_low_risk"}:
                 errors.append("automation_mode_unsupported")
@@ -590,6 +603,7 @@ _ALLOWED_ONBOARDING_KEYS = {
     # 下载习惯
     "disk_threshold_gb", "seeding_time_limit_min", "delivery_folder",
     "auto_download_daily_limit", "preferred_resolution", "jable_hot_auto_download",
+    "jable_hot_periods", "jable_hot_items_per_period",
     "auto_download_enabled", "auto_subscribe_enabled", "automation_mode",
     # 屏蔽与缓存
     BLOCK_KEYWORDS_KEY, "cache_size_limit_gb",

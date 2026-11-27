@@ -5,6 +5,7 @@ import { Chart as ChartJS, ArcElement, BarElement, CategoryScale, LinearScale, T
 import { Bar, Doughnut } from 'react-chartjs-2';
 import { getApiErrorMessage, logSafeError, movieApi, redactText } from '../api';
 import { useToast } from '../components/Toast';
+import { QB_STATE_LABELS, ERROR_SUMMARY_LABELS, labelOf } from '../utils/displayLabels';
 import './DownloadsPage.css';
 
 ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend);
@@ -108,7 +109,9 @@ function DownloadsPage() {
     const [queuePage, setQueuePage] = useState(1);
     const [queueActionId, setQueueActionId] = useState('');
     const { showToast } = useToast();
-    const dataRequestSeqRef = useRef(0);
+    const qbRequestSeqRef = useRef(0);
+    const qbFetchingRef = useRef(false);
+    const queueRequestSeqRef = useRef(0);
 
     const fetchAllTorrents = useCallback(async () => {
         let offset = 0;
@@ -136,34 +139,17 @@ function DownloadsPage() {
         return { success: true, data: allTorrents, total };
     }, []);
 
-    const isFetchingRef = React.useRef(false);
-
-    const loadData = useCallback(async () => {
-        if (isFetchingRef.current) return false;
-        isFetchingRef.current = true;
-        const requestSeq = ++dataRequestSeqRef.current;
-        const isStaleRequest = () => requestSeq !== dataRequestSeqRef.current;
+    // 本地下载队列独立拉取：切换筛选/翻页/操作队列时不重拉 5000 条 qB 种子，也不被 qB 离线或轮询锁阻塞
+    const loadQueue = useCallback(async () => {
+        const requestSeq = ++queueRequestSeqRef.current;
         try {
-            setLoadError('');
-            // 并行请求看板数据、种子列表和本地队列
-            const [dashboardRes, torrentsRes, queueRes] = await Promise.all([
-                movieApi.getQBDashboard(),
-                fetchAllTorrents(),
-                movieApi.getDownloadQueue({
-                    status: queueStatusFilter || undefined,
-                    limit: QUEUE_PAGE_SIZE,
-                    offset: (queuePage - 1) * QUEUE_PAGE_SIZE,
-                })
-            ]);
-            if (isStaleRequest()) return false;
-
-            if (dashboardRes.success && dashboardRes.data && typeof dashboardRes.data === 'object') {
-                setStats(dashboardRes.data);
-            } else {
-                setStats(null);
-            }
-
-            if (queueRes.success && queueRes.data && typeof queueRes.data === 'object') {
+            const queueRes = await movieApi.getDownloadQueue({
+                status: queueStatusFilter || undefined,
+                limit: QUEUE_PAGE_SIZE,
+                offset: (queuePage - 1) * QUEUE_PAGE_SIZE,
+            });
+            if (requestSeq !== queueRequestSeqRef.current) return;
+            if (queueRes?.success && queueRes.data && typeof queueRes.data === 'object') {
                 setQueueItems(Array.isArray(queueRes.data.items) ? queueRes.data.items : []);
                 setQueueByStatus(queueRes.data.by_status || null);
                 setQueueTotal(Number(queueRes.data.total) || 0);
@@ -172,48 +158,117 @@ function DownloadsPage() {
                 setQueueByStatus(null);
                 setQueueTotal(0);
             }
+        } catch (error) {
+            if (requestSeq !== queueRequestSeqRef.current) return;
+            logSafeError('Failed to load local download queue:', error);
+        }
+    }, [queuePage, queueStatusFilter]);
 
-            if (torrentsRes.success) {
-                const torrentList = Array.isArray(torrentsRes.data) ? torrentsRes.data : [];
+    const loadQueueRef = useRef(loadQueue);
+    loadQueueRef.current = loadQueue;
+
+    // qB 看板与种子列表独立拉取：使用 Promise.allSettled 避免单项失败连坐，force=true 允许操作后立即刷新不被锁丢弃
+    const loadQbData = useCallback(async ({ force = false } = {}) => {
+        if (qbFetchingRef.current && !force) return false;
+        qbFetchingRef.current = true;
+        const requestSeq = ++qbRequestSeqRef.current;
+        const isStaleRequest = () => requestSeq !== qbRequestSeqRef.current;
+        try {
+            const [dashboardSettled, torrentsSettled] = await Promise.allSettled([
+                movieApi.getQBDashboard(),
+                fetchAllTorrents(),
+            ]);
+            if (isStaleRequest()) return false;
+
+            if (
+                dashboardSettled.status === 'fulfilled'
+                && dashboardSettled.value?.success
+                && dashboardSettled.value.data
+                && typeof dashboardSettled.value.data === 'object'
+            ) {
+                setStats(dashboardSettled.value.data);
+            } else {
+                if (dashboardSettled.status === 'rejected') {
+                    logSafeError('Failed to load qB dashboard:', dashboardSettled.reason);
+                }
+                setStats(null);
+            }
+
+            if (torrentsSettled.status === 'fulfilled' && torrentsSettled.value?.success) {
+                const torrentList = Array.isArray(torrentsSettled.value.data) ? torrentsSettled.value.data : [];
                 setTorrents(torrentList);
+                setLoadError('');
                 const liveHashes = new Set(torrentList.map(t => t.hash));
                 setSelectedHashes(prev => new Set([...prev].filter(hash => liveHashes.has(hash))));
-            } else {
-                setTorrents([]);
-                setSelectedHashes(new Set());
-                setLoadError(getApiErrorMessage(torrentsRes, '下载任务加载失败'));
+                return true;
             }
-            return torrentsRes.success;
-        } catch (error) {
-            if (isStaleRequest()) return false;
-            logSafeError('Failed to load data:', error);
-            setStats(null);
+
+            const errSource = torrentsSettled.status === 'rejected'
+                ? torrentsSettled.reason
+                : torrentsSettled.value;
+            logSafeError('Failed to load qB torrents:', errSource);
             setTorrents([]);
             setSelectedHashes(new Set());
-            setLoadError(getApiErrorMessage(error, '下载任务加载失败'));
+            setLoadError(getApiErrorMessage(errSource, 'qBittorrent 任务加载失败'));
             return false;
         } finally {
-            isFetchingRef.current = false;
-            if (!isStaleRequest()) setLoading(false);
+            if (requestSeq === qbRequestSeqRef.current) {
+                qbFetchingRef.current = false;
+                setLoading(false);
+            }
         }
-    }, [fetchAllTorrents, queuePage, queueStatusFilter]);
+    }, [fetchAllTorrents]);
 
+    // 本地队列：状态筛选或页码变化时单独刷新，不触发 qB 全量拉取
+    useEffect(() => {
+        loadQueue();
+    }, [loadQueue]);
+
+    // qB 轮询：后台页签（document.hidden）自动暂停，切回前台立刻刷新
     useEffect(() => {
         let cancelled = false;
-        let refreshTimer;
-        const refresh = async () => {
-            const qbOnline = await loadData();
-            if (!cancelled) {
-                refreshTimer = window.setTimeout(refresh, qbOnline ? 8000 : 30000);
+        let refreshTimer = null;
+
+        const scheduleNext = (delayMs) => {
+            if (cancelled) return;
+            window.clearTimeout(refreshTimer);
+            if (typeof document !== 'undefined' && document.hidden) return;
+            refreshTimer = window.setTimeout(runPoll, delayMs);
+        };
+
+        const runPoll = async ({ force = false } = {}) => {
+            if (cancelled) return;
+            if (typeof document !== 'undefined' && document.hidden) return;
+            const [qbResult] = await Promise.allSettled([
+                loadQbData({ force }),
+                loadQueueRef.current(),
+            ]);
+            const qbOnline = qbResult.status === 'fulfilled' && qbResult.value === true;
+            scheduleNext(qbOnline ? 8000 : 30000);
+        };
+
+        const handleVisibilityChange = () => {
+            if (cancelled) return;
+            if (document.hidden) {
+                window.clearTimeout(refreshTimer);
+                refreshTimer = null;
+            } else {
+                runPoll({ force: true });
             }
         };
 
-        refresh();
+        runPoll();
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', handleVisibilityChange);
+        }
         return () => {
             cancelled = true;
             window.clearTimeout(refreshTimer);
+            if (typeof document !== 'undefined') {
+                document.removeEventListener('visibilitychange', handleVisibilityChange);
+            }
         };
-    }, [loadData]);
+    }, [loadQbData]);
 
     // 磁盘颜色逻辑
     const getDiskColorClass = (percent) => {
@@ -280,7 +335,7 @@ function DownloadsPage() {
             const state = String(torrent.state || '').toLowerCase();
             const progress = Number(torrent.progress) || 0;
             if (progress >= 1) counts.completed += 1;
-            else if (state.includes('paused')) counts.paused += 1;
+            else if (state.includes('paused') || state.includes('stopped')) counts.paused += 1;
             else if (state.includes('dl') || state.includes('downloading') || state.includes('meta')) counts.downloading += 1;
             else counts.other += 1;
         });
@@ -375,7 +430,7 @@ function DownloadsPage() {
             if (res.success) {
                 showToast(`${action === 'pause' ? '暂停' : '继续'} ${res.count} 个任务成功`, 'success');
                 clearSelection();
-                await loadData();
+                await loadQbData({ force: true });
             } else {
                 showToast(getApiErrorMessage(res, '任务操作失败'), 'error');
             }
@@ -403,7 +458,7 @@ function DownloadsPage() {
             if (res.success) {
                 showToast(`${action === 'pause' ? '已暂停全部任务' : '已继续全部任务'}`, 'success');
                 clearSelection();
-                await loadData();
+                await loadQbData({ force: true });
             } else {
                 showToast(getApiErrorMessage(res, '任务操作失败'), 'error');
             }
@@ -425,7 +480,7 @@ function DownloadsPage() {
                     `已过滤 ${data.filtered || 0} 个任务，小文件阈值 ${data.min_file_size_mb || 400}MB`,
                     'success'
                 );
-                await loadData();
+                await loadQbData({ force: true });
             } else {
                 showToast(getApiErrorMessage(res, '过滤小文件失败'), 'error');
             }
@@ -449,9 +504,10 @@ function DownloadsPage() {
             const res = await meta.request(item.id);
             if (res.success) {
                 showToast(`${meta.label}成功：${label}`, 'success');
-                await loadData();
+                await loadQueue();
             } else {
-                const reason = QUEUE_ERROR_MESSAGES[res.message] || res.message || `${meta.label}失败`;
+                const reason = QUEUE_ERROR_MESSAGES[res.message]
+                    || labelOf(ERROR_SUMMARY_LABELS, res.message, `${meta.label}失败`);
                 showToast(reason, 'error');
             }
         } catch (error) {
@@ -525,7 +581,7 @@ function DownloadsPage() {
                         <div className="stat-card card">
                             <div className="stat-header">
                                 <h3>磁盘空间</h3>
-                                <span className="stat-value">{diskStats.free_display || 'N/A'} 可用</span>
+                                <span className="stat-value">{diskStats.free_display || '暂无'} 可用</span>
                             </div>
                             <div className="progress-bar-bg">
                                 <div
@@ -534,7 +590,7 @@ function DownloadsPage() {
                                 ></div>
                             </div>
                             <div className="stat-sub">
-                                总共: {diskStats.estimated_total_display || diskStats.total_display || 'N/A'} | 已用: {usedPercent}%
+                                总共: {diskStats.estimated_total_display || diskStats.total_display || '暂无'} | 已用: {usedPercent}%
                             </div>
                         </div>
 
@@ -942,9 +998,13 @@ function TorrentCard({ torrent, selected, onToggle }) {
             'downloading': <><Download size={14} style={{marginRight: 4}} />下载中</>,
             'uploading': <><Upload size={14} style={{marginRight: 4}} />做种中</>,
             'stalledUP': <><Upload size={14} style={{marginRight: 4}} />等待上传</>,
-            'forcedUP': <><Upload size={14} style={{marginRight: 4}} />强制做种</>,
+            'forcedDL': <><Download size={14} style={{marginRight: 4}} />{QB_STATE_LABELS.forcedDL}</>,
+            'forcedUP': <><Upload size={14} style={{marginRight: 4}} />{QB_STATE_LABELS.forcedUP}</>,
+            'checkingResumeData': <><Search size={14} style={{marginRight: 4}} />{QB_STATE_LABELS.checkingResumeData}</>,
             'pausedDL': <><Pause size={14} style={{marginRight: 4}} />已暂停</>,
             'pausedUP': <><Pause size={14} style={{marginRight: 4}} />做种暂停</>,
+            'stoppedDL': <><Pause size={14} style={{marginRight: 4}} />{QB_STATE_LABELS.stoppedDL}</>,
+            'stoppedUP': <><Pause size={14} style={{marginRight: 4}} />{QB_STATE_LABELS.stoppedUP}</>,
             'queuedDL': '⏳ 排队中',
             'queuedUP': '⏳ 做种排队',
             'stalledDL': <><AlertTriangle size={14} style={{marginRight: 4}} />停滞</>,
@@ -957,13 +1017,13 @@ function TorrentCard({ torrent, selected, onToggle }) {
             'completed': <><CheckCircle size={14} style={{marginRight: 4}} />已完成</>,
             'error': <><XCircle size={14} style={{marginRight: 4}} />错误</>,
         };
-        return stateTextMap[state] || state;
+        return stateTextMap[state] || '其他状态';
     };
 
     const getStateColor = (state) => {
         if (!state) return 'secondary';
         if (state.includes('error') || state === 'missingFiles') return 'error';
-        if (state.includes('paused') || state.includes('stalled')) return 'warning';
+        if (state.includes('paused') || state.includes('stopped') || state.includes('stalled')) return 'warning';
         if (state.includes('DL') || state.includes('download')) return 'primary';
         if (state.includes('UP') || state.includes('upload') || state === 'completed') return 'success';
         return 'secondary';
@@ -1014,7 +1074,7 @@ function TorrentCard({ torrent, selected, onToggle }) {
                 <span className="meta-dl">↓ {formatSpeed(torrent.dlspeed)}</span>
                 <span className="meta-ul">↑ {formatSpeed(torrent.upspeed)}</span>
                 <span><Clock size={14} style={{marginRight: 4}} />{addedText}</span>
-                <span title="Tags"><Tag size={14} style={{marginRight: 4}} />{torrent.tags || '-'}</span>
+                <span title="标签"><Tag size={14} style={{marginRight: 4}} />{torrent.tags || '-'}</span>
             </div>
         </div>
     );

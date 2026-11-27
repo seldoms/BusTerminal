@@ -22,17 +22,19 @@ export function loadLibraryIndex(force = false) {
     if (loaded && !force) return Promise.resolve(index);
 
     inflight = movieApi
-        .getLibraryIndex()
+        .getLibraryIndex(force)
         .then((response) => {
-            index = (response && response.index) || {};
+            if (response && response.success !== false) {
+                index = response.index || {};
+                loaded = true;
+            }
         })
         .catch((error) => {
-            // Jellyfin 不可达时保持空索引：查不到不等于没入库，卡片继续显示下载即可
+            // Jellyfin 不可达时保持空索引且不置 loaded=true，允许后续重新尝试
             index = index || {};
             logSafeError('加载已入库索引失败:', error);
         })
         .finally(() => {
-            loaded = true;
             inflight = null;
             notifyListeners();
         });

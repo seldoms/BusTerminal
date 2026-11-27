@@ -21,6 +21,7 @@ qb_data/
 # 被上面的 .env.* 排除会导致 clone 下来找不到模板（首次部署就卡住）。
 !.env.install.example
 !.env.fullstack.example
+!frontend/.env.production
 .DS_Store
 data/
 backend/data/
@@ -34,6 +35,8 @@ backend/cover_cache/
 # 会把站点截图一起挡掉，导致站点图片 404（与文档截图同一个坑）。
 !site/images/*.jpg
 !site/images/*.png
+!docs/images/*.jpg
+!docs/images/*.png
 *.db
 *.tar
 *.zip
@@ -90,16 +93,10 @@ pgdata/
 docker-compose*.bak_*
 docker-compose*.bak_before_*
 
-# pytest 临时目录（--basetemp 指定，避免 Windows 清临时目录崩 WinError 448）
+# pytest 临时目录与缓存（--basetemp 指定，避免 Windows 清临时目录崩 WinError 448）
 .pytest-tmp/
+.pytest_cache/
 
 # pytest 临时目录（本机 --basetemp 指定的项目内路径）
 .tmp_pytest/
 .tmp_probe/
-
-# ── 公开仓库追加：文档资源与前端构建配置必须入库 ──
-# 上面的 *.png / *.jpg 是为忽略封面缓存而设的宽泛规则，会连带排除文档截图，
-# 导致 README 里的图片全部 404；.env.* 则会挡住前端构建配置。
-!docs/images/*.png
-!docs/images/*.jpg
-!frontend/.env.production

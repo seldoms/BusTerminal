@@ -51,11 +51,11 @@ class Notifier:
             msg['To'] = self.receiver
             msg['Subject'] = Header(subject, 'utf-8')
 
-            # 支持 SSL/TLS
+            # 支持 SSL/TLS（必须带 timeout，避免 SMTP 挂起卡死后台告警线程）
             if self.smtp_port == 465:
-                server = smtplib.SMTP_SSL(self.smtp_host, self.smtp_port)
+                server = smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, timeout=15)
             else:
-                server = smtplib.SMTP(self.smtp_host, self.smtp_port)
+                server = smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=15)
                 server.starttls()
             
             server.login(self.smtp_user, self.smtp_pass)

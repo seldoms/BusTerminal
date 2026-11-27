@@ -175,6 +175,46 @@
     color: var(--brand);
 }
 
+.nav-alert-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.14);
+    color: #f59e0b;
+    font-size: 12px;
+    font-weight: 700;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+}
+
+.nav-alert-pill:hover {
+    background: rgba(245, 158, 11, 0.24);
+}
+
+.nav-alert-pill.is-critical {
+    border-color: rgba(239, 68, 68, 0.5);
+    background: rgba(239, 68, 68, 0.16);
+    color: #ef4444;
+}
+
+.nav-alert-pill.is-critical:hover {
+    background: rgba(239, 68, 68, 0.26);
+}
+
+@media (max-width: 640px) {
+    .nav-alert-pill {
+        padding: 0 7px;
+    }
+    .nav-alert-text {
+        display: none;
+    }
+}
+
 .layout-popover {
     position: absolute;
     top: calc(100% + 12px);

@@ -199,6 +199,28 @@ BusTerminal 本身是**调度与索引层**，自己不下载、不刮削、不�
 | `BUS_TERMINAL_INTERNAL_PROXY_ENABLED` | `false` | ⚠️ 必须 false，否则内网服务请求被代理劫持 |
 | `EXTRA_DOMAINS` | 空 | 额外内容源镜像域名，逗号/空格/分号分隔 |
 | `SCRAPER_ALLOW_INSECURE_IMAGE_FETCH` | `false` | 图床证书异常时的降级开关，优先修证书 |
+| `dns_fallback_enabled`（DB 键） | `true` | 设置页 06 可改；系统 DNS 解析失败时自动切备用 DNS |
+| `dns_servers`（DB 键） | `223.5.5.5, 119.29.29.29, 8.8.8.8` | 设置页 06 可改；逗号/分号/空格分隔的 IPv4，最多 8 个，留空恢复默认 |
+| `QB_API_TIMEOUT_SECONDS` | `20` | qB API 单次请求超时秒数，范围 5~120；设置页 06 可覆盖（DB 键 `qb_api_timeout_seconds`） |
+
+> **qB 全量同步与超时（v2.33）**：`qb_api.get_server_state` 原先不带 `rid` 请求
+> `sync/maindata`，生产实测每次返回 **1922 个种子 / 26.3MB / 3~8 秒**，而超时硬编码 5 秒，
+> 导致磁盘监控与种子整理每轮 `ReadTimeout`（KI-085）。现在首次全量，之后带上次 `rid`
+> 走增量（实测 **9B~33KB / 0.01~0.2 秒**）。增量响应的 `server_state` 只含变化字段、
+> **不含 `free_space_on_disk`**，因此本地缓存完整状态并合并变化字段，避免把磁盘余量误判为 0
+> 而暂停下载。qB 重启后 `rid` 失效时响应带 `full_update=true`，自动整体替换缓存。
+> 所有 qB API 超时统一走 `api_timeout()`，默认 20 秒，设置页 06 可改、立即生效。
+
+> **DNS 自动降级（v2.30）**：2026-11-17 生产实测，容器平台给 host 网络容器生成的
+> `/etc/resolv.conf` 只指向内置 DNS 转发器（如 `10.0.0.x` 容器网桥地址）；该转发器假死后，所有外网域名（含 qB 反代域名
+> `qb.example.com`）都解析不了，但宿主机外网、网关 DNS、公共 DNS 全都正常。
+> `backend/dns_fallback.py` 在 Python `socket.getaddrinfo` 层兜底：系统解析抛 `gaierror` 时，
+> 顺序向上面配置的备用 DNS 发纯 UDP A 查询，成功结果缓存 5 分钟，并在设置页显示累计次数/生效服务器。
+> **不改容器 resolv.conf、不改栈文件**，改设置立即生效。覆盖 requests / urllib / httpx 等全部 Python 出网链路；
+> scrapling / curl_cffi 走 libcurl 的 C resolver 不受影响，因此 `scrapling_adapter` 会在
+> **DNS 降级期间直接改走 requests**（不再让 libcurl 白重试两次刷 `curl (6)` ERROR），
+> 以及在网络类失败（实测 `DNSError` / `SSLError`）时降级到 requests 再试一次，
+> 让 discovery / jable 的整条抓取链路一起恢复。IP 字面量、localhost、容器名、AF_INET6 请求不触发兜底。
 
 ### 6.5 缓存与性能
 
@@ -321,9 +343,25 @@ BusTerminal 本身是**调度与索引层**，自己不下载、不刮削、不�
 | 保存 | `sysConfig` 与已落库基线逐键比对，有改动才出底部保存条；「查看明细」列出真实键名，「放弃」回滚，保存成功回读覆盖 |
 | 主题 / 作用域 | 跟随全局 `data-theme`，设置页**只在 `.settings-hub-container` 内重定义同名变量**，不影响其他页面。视觉层是 `SettingsPage.unslop.css`，删掉 `SettingsPage.jsx` 里那行 import 即可回退 |
 
-⚠️ 原型 `.workbuddy/prototypes/settings-redesign.html` 里的「88 项 / 6 组一页」是设计稿：其中
-28 项后端没有入口，热门榜日/周/月与每日 01:00 刷新也没有对应配置键，**不要照抄成真实控件**。
+⚠️ 早期静态设计原型里的「88 项 / 6 组一页」只是视觉稿：其中
+28 项后端没有入口，**不要照抄成真实控件**。每日 01:00 刷新至今没有对应配置键（实际投递时刻由
+`scrape_schedule_v1` 的 `jable_hot` 控制，默认 08:00 / 18:00）。
 真实页保留 10 个已接线的分类，视觉与交互口径取自原型，但每一项都对应真实 API。
+
+**配置入口唯一原则（2026-11-15）**：策略可以在初始化向导问一次，但必须能跳过；跳过只写
+`onboarding_completed`，不覆盖任何配置键。之后所有策略都要能在设置页随时改，不能只留在向导里。
+已按此原则补齐：`jable_hot_periods`（日/周/月，至少一榜）、`jable_hot_items_per_period`
+（1–100，默认 30）、`jable_hot_pending_limit`（1–200，默认 40，每轮消化多少待投递条目）、
+`jable_hot_fill_second_page`（默认关；Jable 每页只给 24 条，打开后不足「每榜条数」才抓第 2 页）、
+`auto_download_daily_limit`、`preferred_resolution`、`ollama_batch_size`、`internal_proxy_enabled`。
+策略本体与非法值回落规则在 `backend/download_policy.py`。
+
+热榜轮次（08:00 / 18:00）取实时榜单，不再读 4 小时前的 stale 缓存。站点每页只返 24 条，
+**默认不硬凑、抓到多少更新多少**；确实想凑满「每榜条数」再打开设置页 05 的「不足时抓第 2 页」
+（按番号去重，最多补一页）。每轮 pending 处理量默认 40，覆盖三榜一轮约 38 条新增，避免积压。
+`jellyfin_auto_delete_enabled` 与 6 个 `auto_delete_*`（共 7 个）只返回、不可写的死配置
+已从 `/api/config/system` 返回值中移除；独立的 Jellyfin 清理任务仍以
+`get_config(...) or 默认值` 读取这些键，不受影响。
 
 ---
 

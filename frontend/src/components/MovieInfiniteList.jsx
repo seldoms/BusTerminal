@@ -24,12 +24,10 @@ const resolveKey = (item, index) => item?.id || item?.detail_url || item?.url ||
 // 回滚到很前面的概率极低，真要回去点导航重新进即可。
 const MAX_RENDERED_ITEMS = 600;
 
-// 返回 { items, dropped } —— dropped 是被裁掉的条目数，调用方据此回退页码，
-// 否则下次请求会从原页号继续，出现「第 N 页之后又出现第 N 页内容」的重复。
+// 超过上限时只保留末尾窗口，不回退后端分页游标（避免命中 loadedPagesRef 导致无限滚动停滞）。
 function trimToWindow(items) {
-    if (items.length <= MAX_RENDERED_ITEMS) return { items, dropped: 0 };
-    const next = items.slice(items.length - MAX_RENDERED_ITEMS);
-    return { items: next, dropped: items.length - next.length };
+    if (items.length <= MAX_RENDERED_ITEMS) return items;
+    return items.slice(items.length - MAX_RENDERED_ITEMS);
 }
 
 // 连续这么多页都没有可展示条目就认为到底了（避免一路翻页打爆源站）
@@ -230,22 +228,11 @@ function MovieInfiniteList({
                 setMovies(prev => {
                     const existingIds = new Set(prev.map(m => resolveKey(m)));
                     const merged = [...prev, ...responseMovies.filter(m => !existingIds.has(resolveKey(m)))];
-                    const trimmed = trimToWindow(merged);
-                    // 裁掉了前面的条目，页码要同步回退，否则下次请求从原页号继续会拉回重复内容
-                    if (trimmed.dropped > 0) {
-                        const pagesDropped = Math.max(1, Math.round(trimmed.dropped / Math.max(initialLimit, 1)));
-                        const newPage = Math.max(1, pageNum - pagesDropped);
-                        pageRef.current = newPage;
-                        setPage(newPage);
-                    }
-                    return trimmed.items;
+                    return trimToWindow(merged);
                 });
-                // 页码只在没发生裁剪时在这里推进。裁剪时（dropped > 0）
-                // 上面的回调已经把它回退了，这里再赋值会把回退覆盖掉。
-                if (moviesRef.current.length <= MAX_RENDERED_ITEMS) {
-                    setPage(pageNum);
-                    pageRef.current = pageNum;
-                }
+                // 后端分页游标单调递增，DOM 窗口裁剪不影响下一页页号
+                setPage(pageNum);
+                pageRef.current = pageNum;
 
                 // 提前把本页封面/头像拉进本地图片缓存，滚动到位即瞬时显示
                 const imageUrlGetter = getImageUrl || (m => m.cover);
@@ -380,7 +367,8 @@ function MovieInfiniteList({
         setHasMore(true);
         hasMoreRef.current = true;
         setErrorMessage('');
-        loadPage(pageRef.current + 1, requestSeqRef.current);
+        const targetPage = moviesRef.current.length === 0 ? 1 : pageRef.current + 1;
+        loadPage(targetPage, requestSeqRef.current);
     }, [loadPage]);
 
     // 固定哨兵节点观察：不随 movies/loading 变化而反复断开重建，避免观察器失效

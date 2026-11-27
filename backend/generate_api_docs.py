@@ -30,7 +30,7 @@ def render_api_markdown(schema: Dict) -> str:
         "",
         "Runtime documentation: `/docs`; machine-readable schema: `/openapi.json`.",
         "",
-        "The service currently has no built-in authentication. Keep it on a trusted LAN or behind an authenticated reverse proxy/VPN.",
+        "Built-in authentication uses HMAC-SHA256 Bearer tokens (`/api/auth/setup`, `/api/auth/login`, `/api/auth/status`), enforced whenever `REQUIRE_AUTH` is enabled (default `true`) and at least one admin user exists in the database (`/api/health/*`, `/api/proxy/image`, and `/api/webhooks/jellyfin` remain exempt). Still keep the service on a trusted LAN or behind an authenticated reverse proxy/VPN.",
         "",
         "## Verification levels",
         "",

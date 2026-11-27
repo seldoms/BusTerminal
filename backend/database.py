@@ -80,6 +80,7 @@ SENSITIVE_CONFIG_KEYS = {
     "baidu_secret",
     "jellyfin_api_key",
     "email_pass",
+    "smtp_pass",
     "system_proxy",
     "qb_config",
     "qb_password",
@@ -1421,6 +1422,7 @@ class Database:
                 "created_at": "DOUBLE PRECISION" if self.is_postgres else "REAL",
                 # 2026-09-24 防二次污染：归一化番号（与清洗脚本同一规则，供入库查重）
                 "code_norm": "TEXT",
+                "original_title": "TEXT",
             },
             "users": {
                 "must_change_password": "BOOLEAN DEFAULT FALSE" if self.is_postgres else "INTEGER DEFAULT 0",
@@ -1536,6 +1538,7 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_movies_scraped_at ON movies (scraped_at)",
             "CREATE INDEX IF NOT EXISTS idx_movies_detail_url ON movies (detail_url)",
             "CREATE INDEX IF NOT EXISTS idx_movies_code_norm ON movies (code_norm)",
+            "CREATE INDEX IF NOT EXISTS idx_movies_original_title ON movies (original_title)",
             "CREATE INDEX IF NOT EXISTS idx_download_queue_status_created ON download_queue (status, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_download_queue_movie_status ON download_queue (movie_id, status)",
             "CREATE INDEX IF NOT EXISTS idx_download_queue_magnet_status ON download_queue (magnet, status)",
@@ -2888,15 +2891,17 @@ class Database:
             except Exception:
                 parsed = val
 
+            decrypted_sensitive = False
             if _is_sensitive_config_key(key) and isinstance(parsed, str):
                 decrypted = _decrypt_config_value(parsed)
                 if decrypted != parsed:
+                    decrypted_sensitive = True
                     try:
                         parsed = json.loads(decrypted)
                     except Exception:
                         parsed = decrypted
 
-            if isinstance(parsed, str):
+            if isinstance(parsed, str) and not decrypted_sensitive:
                 parsed = parsed.strip('"\'')
             self._config_cache[key] = (time.time(), parsed)
             return parsed
@@ -2923,14 +2928,16 @@ class Database:
                     parsed = json.loads(val)
                 except Exception:
                     parsed = val
+                decrypted_sensitive = False
                 if _is_sensitive_config_key(key) and isinstance(parsed, str):
                     decrypted = _decrypt_config_value(parsed)
                     if decrypted != parsed:
+                        decrypted_sensitive = True
                         try:
                             parsed = json.loads(decrypted)
                         except Exception:
                             parsed = decrypted
-                if isinstance(parsed, str):
+                if isinstance(parsed, str) and not decrypted_sensitive:
                     parsed = parsed.strip('"\'')
                 result[key] = parsed
                 self._config_cache[key] = (now, parsed)
@@ -3169,6 +3176,8 @@ class Database:
         organize_status: str = None,
         jellyfin_status: str = None,
         cleanup_status: str = None,
+        updated_before: Optional[float] = None,
+        order_asc: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> List[Dict]:
@@ -3192,8 +3201,13 @@ class Database:
                     clauses.append(f"{column} = {placeholder}")
                     params.append(value)
 
+            if updated_before is not None:
+                clauses.append(f"updated_at <= {placeholder}")
+                params.append(float(updated_before))
+
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            sql = f"SELECT * FROM movie_lifecycle {where} ORDER BY updated_at DESC LIMIT {placeholder} OFFSET {placeholder}"
+            direction = "ASC" if order_asc else "DESC"
+            sql = f"SELECT * FROM movie_lifecycle {where} ORDER BY updated_at {direction} LIMIT {placeholder} OFFSET {placeholder}"
             cursor.execute(sql, (*params, limit, offset))
             return [dict(row) for row in cursor.fetchall()]
         finally:
@@ -5390,11 +5404,12 @@ class Database:
         watch_count_max: int = 1,
         retention_days: int = 30,
         limit: int = 50,
+        keep_favorite: bool = True,
     ) -> List[Dict]:
         """返回可自动删除的已看片候选：
 
-        条件：is_watched + watch_count<=N + not is_liked + 最后观看超过保留期，
-        且 local_files 有磁盘文件、cleanup_candidates 里有 jellyfin_id 映射。
+        条件：is_watched + watch_count<=N + (keep_favorite 时 not is_liked) + 最后观看超过保留期，
+        且 local_files 有磁盘文件、尚未在 movie_lifecycle 标记为 cleanup_status='deleted'。
         按 last_watched_at 升序（最久没看优先）。用于自动删除执行器。
         """
         conn = self.get_connection()
@@ -5406,7 +5421,8 @@ class Database:
             cap = max(1, min(int(limit), 200))
 
             if self.is_postgres:
-                sql = """
+                favorite_clause = "AND m.is_liked = FALSE" if keep_favorite else ""
+                sql = f"""
                 SELECT m.id, m.title, m.watch_count, m.last_watched_at,
                        l.file_path, l.symlink_path,
                        (SELECT c.jellyfin_id FROM cleanup_candidates c WHERE c.movie_id = m.id LIMIT 1) AS jellyfin_id
@@ -5414,14 +5430,20 @@ class Database:
                 JOIN local_files l ON m.id = l.movie_id
                 WHERE m.is_watched = TRUE
                   AND m.watch_count <= %s
-                  AND m.is_liked = FALSE
+                  {favorite_clause}
                   AND m.last_watched_at < %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM movie_lifecycle ml
+                      WHERE ml.movie_id = m.id
+                        AND ml.cleanup_status = 'deleted'
+                  )
                 ORDER BY m.last_watched_at ASC
                 LIMIT %s
                 """
                 cursor.execute(sql, (int(watch_count_max), cutoff, cap))
             else:
-                sql = """
+                favorite_clause = "AND m.is_liked = 0" if keep_favorite else ""
+                sql = f"""
                 SELECT m.id, m.title, m.watch_count, m.last_watched_at,
                        l.file_path, l.symlink_path,
                        (SELECT c.jellyfin_id FROM cleanup_candidates c WHERE c.movie_id = m.id LIMIT 1) AS jellyfin_id
@@ -5429,8 +5451,13 @@ class Database:
                 JOIN local_files l ON m.id = l.movie_id
                 WHERE m.is_watched = 1
                   AND m.watch_count <= ?
-                  AND m.is_liked = 0
+                  {favorite_clause}
                   AND m.last_watched_at < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM movie_lifecycle ml
+                      WHERE ml.movie_id = m.id
+                        AND ml.cleanup_status = 'deleted'
+                  )
                 ORDER BY m.last_watched_at ASC
                 LIMIT ?
                 """
@@ -5592,6 +5619,61 @@ class Database:
         finally:
             self._release_connection(conn)
 
+    def get_cleanup_candidates_by_ids(self, ids) -> List[Dict]:
+        """按候选 id 批量取完整行（含 file_path/is_favorite/status），供执行删除前二次校验。"""
+        cleaned = []
+        for value in ids or []:
+            text = str(value or "").strip()
+            if text and text not in cleaned:
+                cleaned.append(text)
+        if not cleaned:
+            return []
+        placeholder = "%s" if self.is_postgres else "?"
+        marks = ",".join([placeholder] * len(cleaned))
+        conn = self.get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                f"SELECT * FROM cleanup_candidates WHERE id IN ({marks})",
+                tuple(cleaned),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+        finally:
+            self._release_connection(conn)
+
+    def mark_cleanup_candidates_deleted(self, ids, actor: str, reason: str) -> int:
+        """把已成功删除的候选置 status='deleted'，防每小时扫描复活；返回更新条数。"""
+        cleaned = []
+        for value in ids or []:
+            text = str(value or "").strip()
+            if text and text not in cleaned:
+                cleaned.append(text)
+        if not cleaned:
+            return 0
+        now = time.time()
+        safe_actor = redact_log_message(actor)[:120]
+        safe_reason = redact_log_message(reason)[:500]
+        placeholder = "%s" if self.is_postgres else "?"
+        marks = ",".join([placeholder] * len(cleaned))
+        conn = self.get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                f"""
+                UPDATE cleanup_candidates
+                SET status = {placeholder}, decision_actor = {placeholder},
+                    decision_reason = {placeholder}, decided_at = {placeholder},
+                    updated_at = {placeholder}
+                WHERE id IN ({marks}) AND status IN ('candidate', 'approved')
+                """,
+                ("deleted", safe_actor, safe_reason, now, now, *cleaned),
+            )
+            updated = cursor.rowcount
+            conn.commit()
+            return updated
+        finally:
+            self._release_connection(conn)
+
     def decide_cleanup_candidate(
         self,
         candidate_id: str,
@@ -5711,6 +5793,47 @@ class Database:
             conn.commit()
         finally:
             self._release_connection(conn)
+
+    def get_jable_hot_stats(self, since_ts: Optional[float] = None) -> Dict[str, Any]:
+        """热榜投递的真实战绩：按状态计数 + 最近一次写入时间。
+
+        设置页「热榜下载」面板用。`since_ts` 传今天 0 点即可只看今日。
+        任何异常都返回空统计（面板缺数字比整个接口 500 好）。
+        """
+        result: Dict[str, Any] = {"total": 0, "by_status": {}, "last_added_at": None}
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            placeholder = "%s" if self.is_postgres else "?"
+            params: tuple = ()
+            where = ""
+            if since_ts is not None:
+                where = " WHERE added_at >= " + placeholder
+                params = (float(since_ts),)
+            cursor.execute(
+                "SELECT status, count(*) AS c FROM jable_hot_list" + where + " GROUP BY status",
+                params,
+            )
+            by_status = {}
+            for row in cursor.fetchall():
+                key = row["status"] if isinstance(row, dict) else row[0]
+                count = row["c"] if isinstance(row, dict) else row[1]
+                by_status[str(key or "unknown")] = int(count or 0)
+            cursor.execute("SELECT max(added_at) AS mx FROM jable_hot_list" + where, params)
+            row = cursor.fetchone()
+            last_added = row["mx"] if isinstance(row, dict) else (row[0] if row else None)
+            result = {
+                "total": sum(by_status.values()),
+                "by_status": by_status,
+                "last_added_at": float(last_added) if last_added else None,
+            }
+        except Exception as e:
+            logging.warning("get_jable_hot_stats failed: %s", type(e).__name__)
+        finally:
+            if conn is not None:
+                self._release_connection(conn)
+        return result
 
     def save_pending_download(self, movie_id: str, title: str, source: str = 'jable', note: str = '') -> bool:
         """Save a pending download movie."""
@@ -5845,56 +5968,11 @@ class Database:
             self._release_connection(conn)
 
     def get_movies_by_actress_id(self, actress_id: str, limit: int = 30, offset: int = 0) -> List[Dict]:
-        """
-        Find movies that include the actress id in detail_json stars data.
-        """
-        import json
-        conn = self.get_connection()
-        try:
-            cursor = conn.cursor()
-
-            if self.is_postgres:
-                sql = """
-                    SELECT id, title, original_title, cover, release_date, detail_json
-                    FROM movies
-                    WHERE detail_json @> %s::jsonb
-                       OR detail_json::text LIKE %s
-                    ORDER BY release_date DESC
-                    LIMIT %s OFFSET %s
-                """
-                # PostgreSQL: use JSONB contains when possible and LIKE as fallback.
-                jsonb_pattern = json.dumps({"stars": [{"id": actress_id}]})
-                cursor.execute(sql, (jsonb_pattern, f'%{actress_id}%', limit, offset))
-            else:
-                # SQLite: use LIKE against stored detail JSON.
-                sql = """
-                    SELECT id, title, original_title, cover, release_date, detail_json
-                    FROM movies
-                    WHERE detail_json LIKE ?
-                    ORDER BY release_date DESC
-                    LIMIT ? OFFSET ?
-                """
-                cursor.execute(sql, (f'%{actress_id}%', limit, offset))
-
-            rows = cursor.fetchall()
-            movies = []
-            for row in rows:
-                data = dict(row)
-                # 瑙ｆ瀽 detail_json
-                if data.get('detail_json'):
-                    try:
-                        detail = json.loads(data['detail_json']) if isinstance(data['detail_json'], str) else data['detail_json']
-                        stars = detail.get('stars', [])
-                        actress_in_movie = [s for s in stars if s.get('id') == actress_id]
-                        if actress_in_movie:
-                            data['stars'] = actress_in_movie
-                            movies.append(data)
-                    except (TypeError, json.JSONDecodeError, AttributeError) as exc:
-                        logging.debug("Invalid detail_json while loading actress %s movies: %s", display_value_for_log(actress_id), type(exc).__name__)
-
-            return movies
-        finally:
-            self._release_connection(conn)
+        """按演员 ID 查询关联影片：统一走 movie_actresses 索引表，避免全表扫描 detail_json。"""
+        actress_id = str(actress_id or "").strip()
+        if not actress_id:
+            return []
+        return self.get_movies_by_actress_id_indexed(actress_id, limit=limit, offset=offset)
 
     def get_library_movies(self, is_watched=None, is_liked=None, query=None, limit=50, offset=0):
         """Return library movies with optional watched/favorite filters."""

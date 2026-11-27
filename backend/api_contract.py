@@ -19,6 +19,7 @@ _EXTERNAL_WRITE_OPERATIONS = {
     ("POST", "/api/actresses/{actress_id}/sync_jellyfin"),
     ("POST", "/api/jellyfin/items/delete"),
     ("POST", "/api/jellyfin/items/delete_async"),
+    ("POST", "/api/cleanup/candidates/execute"),
     ("DELETE", "/api/jellyfin/delete_task/{task_id}"),
     ("POST", "/api/jellyfin/sync_status"),
     ("POST", "/api/scrape/jellyfin-refresh"),

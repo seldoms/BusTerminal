@@ -9,6 +9,7 @@ from movie_normalization import normalize_movie_list
 from cover_upgrade_service import is_javdb_cover, should_replace_cover
 from scrape_budget import PURPOSE_PRELOAD, ScrapeBudget, source_for_url
 import javbus_path
+import download_policy
 
 
 DISCOVERY_SOURCES = {"jable", "javbus", "javdb", "airav"}
@@ -611,11 +612,66 @@ class DiscoveryService:
 
             self.stop_event.wait(60)
 
+    def _fetch_jable_hot_list(
+        self, sort_by: str, limit: int, fill_second_page: bool = False
+    ) -> List[Dict]:
+        """热榜轮次抓实时榜单；站点每页只给 24 条，按需抓第 2 页补齐。
+
+        默认不硬凑（有多少更新多少）；只有设置页打开「不足时抓第 2 页」才翻页。
+        """
+        movies = list(self.jable_scraper.get_hot_movies(
+            page=1, limit=limit, sort_by=sort_by, force_refresh=True, translate=False
+        ) or [])
+        if not fill_second_page or len(movies) >= limit:
+            return movies[:limit]
+
+        seen = {str(m.get("id")) for m in movies if m.get("id")}
+        page = 2
+        while len(movies) < limit and page <= 2:  # 最多补一页，避免放大抓取量
+            try:
+                extra = self.jable_scraper.get_hot_movies(
+                    page=page, limit=limit, sort_by=sort_by,
+                    force_refresh=True, translate=False,
+                ) or []
+            except Exception as exc:
+                self.logger.warning(
+                    "Jable %s page %s fetch failed: %s",
+                    sort_by, page, self.safe_exception_label(exc),
+                )
+                break
+            added = 0
+            for movie in extra:
+                mid = str(movie.get("id") or "")
+                if mid and mid in seen:
+                    continue
+                if mid:
+                    seen.add(mid)
+                movies.append(movie)
+                added += 1
+                if len(movies) >= limit:
+                    break
+            self.logger.info(
+                "Jable %s page %s: got %s, added %s", sort_by, page, len(extra), added
+            )
+            if not added:
+                break
+            page += 1
+        return movies[:limit]
+
     def _run_jable_hot_discovery_cycle(self, now: datetime) -> Dict[str, Any]:
         self.logger.info("[%s] Starting Jable hot discovery cycle", now.strftime("%Y-%m-%d %H:%M:%S"))
 
-        summary: Dict[str, Any] = {"fetched": 0, "lists": 0, "pending": 0, "quota_stopped": False}
-        for sort_by in ["video_viewed_today", "video_viewed_week", "video_viewed_month"]:
+        periods = download_policy.hot_periods(self.db)
+        items_per_period = download_policy.hot_items_limit(self.db)
+        summary: Dict[str, Any] = {
+            "fetched": 0, "lists": 0, "pending": 0, "quota_stopped": False,
+            # 带上本次实际用的策略，便于任务卡核对设置是否真的生效
+            "periods": periods,
+            "items_per_period": items_per_period,
+        }
+        fill_second_page = download_policy.hot_fill_second_page(self.db)
+        summary["fill_second_page"] = fill_second_page
+        for sort_by in download_policy.hot_sort_bys(self.db):
             if self.stop_event.is_set():
                 break
             if not self.scrape_budget.try_acquire("jable", PURPOSE_PRELOAD):
@@ -625,7 +681,9 @@ class DiscoveryService:
                 return summary
 
             try:
-                movies = self.jable_scraper.get_hot_movies(page=1, limit=30, sort_by=sort_by, translate=False)
+                movies = self._fetch_jable_hot_list(
+                    sort_by, items_per_period, fill_second_page=fill_second_page
+                )
                 if not movies:
                     continue
 
@@ -639,7 +697,9 @@ class DiscoveryService:
                 self.logger.error("Failed to fetch Jable %s hot list: %s", sort_by, self.safe_exception_label(e))
                 summary["list_errors"] = int(summary.get("list_errors") or 0) + 1
 
-        pending = self.db.get_pending_jable_hot_items(limit=20)
+        pending_limit = download_policy.hot_pending_limit(self.db)
+        summary["pending_limit"] = pending_limit
+        pending = self.db.get_pending_jable_hot_items(limit=pending_limit)
         summary["pending"] = len(pending or [])
         if pending:
             self.logger.info("Processing %s pending Jable hot items", len(pending))
@@ -649,7 +709,8 @@ class DiscoveryService:
             for item in pending:
                 if self.stop_event.is_set():
                     break
-                self._process_pending_jable_hot_item(item)
+                if self._process_pending_jable_hot_item(item) == "deferred":
+                    summary["deferred_quiet_hours"] = int(summary.get("deferred_quiet_hours") or 0) + 1
 
         self.logger.info("Jable hot discovery cycle finished.")
         return summary
@@ -677,7 +738,9 @@ class DiscoveryService:
                 self.db.update_jable_hot_status(movie_id, sort_by, "failed_not_found")
                 return
 
-            best_magnet = self.scraper.select_alive_magnet(detail["magnets"], preference="1080P")
+            best_magnet = self.scraper.select_alive_magnet(
+                detail["magnets"], preference=download_policy.preferred_resolution(self.db)
+            )
             if not best_magnet:
                 self.db.save_pending_download(movie_id, item["title"], source="jable", note="no_suitable_magnet")
                 self.db.update_jable_hot_status(movie_id, sort_by, "failed_no_magnet")
@@ -697,6 +760,15 @@ class DiscoveryService:
                 automated=True,
             )
             if not permission["allowed"]:
+                # 静默期（如周末全天）只是「现在不许下」，不是「这片不该下」。
+                # 早期实现会把它标成 blocked，等于把整个静默期间的榜单永久丢弃 ——
+                # 2026-11-15 实测生产积了 316 条 blocked，全是周末被挡下的。
+                # 保持 pending，等静默结束后下一轮自动重试。
+                if permission["reasons"] == ["qb_quiet_hours"]:
+                    self.logger.info(
+                        "Jable hot item %s deferred: qB quiet hours active", movie_id
+                    )
+                    return "deferred"
                 if permission["reasons"] in (
                     ["auto_download_disabled"],
                     ["automation_mode_not_auto_approve"],

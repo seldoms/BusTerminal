@@ -20,8 +20,20 @@ import {
     getLifecycleMovies,
     runAmaneIngest,
     confirmAmaneVisibility,
+    getApiErrorMessage,
 } from '../../api';
+import { useToast } from '../../components/Toast';
+import { DATABASE_TABLE_LABELS, labelOf } from '../../utils/displayLabels';
 import SecretInput from './SecretInput';
+
+const INVENTORY_FIELD_LABELS = {
+    automation: '自动处理方式',
+    ingest: '入库通道',
+    min_file_size: '最小文件大小',
+    blacklist_patterns: '屏蔽规则',
+    recursive: '递归扫描',
+    write_nfo: '写入元数据文件',
+};
 
 const STATUS_ICON = {
     ok: <CheckCircle2 size={15} color="var(--success, #16a34a)" />,
@@ -51,6 +63,7 @@ async function loadPending() {
 }
 
 export default function SettingsMediaStackTab() {
+    const { showToast } = useToast();
     const [loading, setLoading] = useState(true);
     const [checking, setChecking] = useState(false);
     const [savingToken, setSavingToken] = useState(false);
@@ -116,11 +129,20 @@ export default function SettingsMediaStackTab() {
             const payload = {};
             if (baseUrl) payload.base_url = baseUrl;
             if (token) payload.token = token;
-            await saveAmaneConfig(payload);
+            const res = await saveAmaneConfig(payload);
+            if (res?.success === false) {
+                const msg = getApiErrorMessage(res, '保存凭据失败');
+                setError(msg);
+                showToast(msg, 'error');
+                return;
+            }
             setToken('');
+            showToast('amane 凭据已保存', 'success');
             await load(true);
         } catch (err) {
-            setError(err?.response?.data?.detail || String(err));
+            const msg = getApiErrorMessage(err, '保存凭据失败');
+            setError(msg);
+            showToast(msg, 'error');
         } finally {
             setSavingToken(false);
         }
@@ -130,7 +152,7 @@ export default function SettingsMediaStackTab() {
         setSavingIngest(true);
         setError('');
         try {
-            await saveAmaneIngestConfig({
+            const res = await saveAmaneIngestConfig({
                 enabled: ingest.enabled,
                 library_id: ingest.library_id,
                 scan_path: ingest.scan_path,
@@ -138,9 +160,18 @@ export default function SettingsMediaStackTab() {
                 verify_visible: ingest.verify_visible,
                 dedupe_enabled: ingest.dedupe_enabled,
             });
+            if (res?.success === false) {
+                const msg = getApiErrorMessage(res, '保存闭环参数失败');
+                setError(msg);
+                showToast(msg, 'error');
+                return;
+            }
+            showToast('入库闭环参数已保存', 'success');
             await load();
         } catch (err) {
-            setError(err?.response?.data?.detail || String(err));
+            const msg = getApiErrorMessage(err, '保存闭环参数失败');
+            setError(msg);
+            showToast(msg, 'error');
         } finally {
             setSavingIngest(false);
         }
@@ -152,10 +183,19 @@ export default function SettingsMediaStackTab() {
         setRetrying(movie_id);
         setError('');
         try {
-            await runAmaneIngest({ movie_id, number: movie_id, force: true });
+            const res = await runAmaneIngest({ movie_id, number: movie_id, force: true });
+            if (res?.success === false) {
+                const msg = getApiErrorMessage(res, `${movie_id} 重新入库失败`);
+                setError(msg);
+                showToast(msg, 'error');
+            } else {
+                showToast(`${movie_id} 已触发重新入库`, 'success');
+            }
             setPendingItems(await loadPending());
         } catch (err) {
-            setError(err?.response?.data?.detail || String(err));
+            const msg = getApiErrorMessage(err, `${movie_id} 重新入库失败`);
+            setError(msg);
+            showToast(msg, 'error');
         } finally {
             setRetrying('');
         }
@@ -165,9 +205,25 @@ export default function SettingsMediaStackTab() {
         setRetrying(`${movie_id}#visible`);
         setError('');
         try {
-            await confirmAmaneVisibility({ movie_id, number: movie_id });
+            const res = await confirmAmaneVisibility({ movie_id, number: movie_id });
+            if (res?.success === false) {
+                const msg = getApiErrorMessage(res, `${movie_id} 可见性确认失败`);
+                setError(msg);
+                showToast(msg, 'error');
+            } else {
+                const visible = res?.data?.visible ?? res?.visible;
+                showToast(
+                    visible === false
+                        ? `${movie_id} 暂未在 Jellyfin 中检测到`
+                        : `${movie_id} Jellyfin 可见性确认完成`,
+                    visible === false ? 'warning' : 'success',
+                );
+            }
+            setPendingItems(await loadPending());
         } catch (err) {
-            setError(err?.response?.data?.detail || String(err));
+            const msg = getApiErrorMessage(err, `${movie_id} 可见性确认失败`);
+            setError(msg);
+            showToast(msg, 'error');
         } finally {
             setRetrying('');
         }
@@ -181,7 +237,7 @@ export default function SettingsMediaStackTab() {
                     <div>
                         <h3 className="card-title">媒体栈连通性</h3>
                         <p className="card-subtitle">
-                            方案 C：BusTerminal 不碰文件，扫描/刮削/整理全部由 amane 执行，这里只做连通性与凭据校验
+                            本页仅校验媒体栈连通性与凭据，文件扫描、刮削、整理全部由媒体工具执行
                         </p>
                     </div>
                     <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
@@ -308,7 +364,7 @@ export default function SettingsMediaStackTab() {
                 <div className="card-body">
                     {[
                         ['enabled', '启用入库闭环', '下载完成后自动触发 amane 入库'],
-                        ['organize_enabled', '整理归档', '入库后触发 amane organize（改文件名与目录）'],
+                        ['organize_enabled', '整理归档', '入库后自动整理归档（重命名文件与目录）'],
                         ['verify_visible', '确认 Jellyfin 可见', '整理后刷新 Jellyfin 并轮询到该片可见'],
                         ['dedupe_enabled', '去重仲裁', '提交下载前查库里是否已有同番号'],
                     ].map(([key, label, desc]) => (
@@ -336,7 +392,7 @@ export default function SettingsMediaStackTab() {
                                 className="settings-input"
                                 value={ingest.library_id ?? ''}
                                 onChange={(e) => patchIngest('library_id', e.target.value)}
-                                placeholder="留空则挑第一个 automation=scrape 的库"
+                                placeholder="留空则自动选择第一个可刮削的媒体库"
                             />
                         </div>
                         <div className="form-group flex-1">
@@ -346,7 +402,7 @@ export default function SettingsMediaStackTab() {
                                 className="settings-input"
                                 value={ingest.scan_path || ''}
                                 onChange={(e) => patchIngest('scan_path', e.target.value)}
-                                placeholder="completed"
+                                placeholder="已完成"
                             />
                         </div>
                     </div>
@@ -439,8 +495,10 @@ export default function SettingsMediaStackTab() {
                                 )}
                                 {(lib.suggestions || []).map((s) => (
                                     <span className="toggle-help" key={`${lib.id}-${s.field}`}>
-                                        {s.severity === 'fail' ? '必须改' : '建议改'}：{s.field} 当前
-                                        {JSON.stringify(s.current)} → 建议 {JSON.stringify(s.recommended)}（{s.reason}）
+                                        {s.severity === 'fail' ? '必须改' : '建议改'}：
+                                        {labelOf(INVENTORY_FIELD_LABELS, s.field, labelOf(DATABASE_TABLE_LABELS, s.field, '配置项'))}
+                                        {' '}当前值不符合建议，建议调整为推荐配置
+                                        {s.reason ? `（${s.reason}）` : ''}
                                     </span>
                                 ))}
                             </div>

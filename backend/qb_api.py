@@ -7,12 +7,35 @@ qBittorrent API 封装模块
 import requests
 import logging
 import re
-from typing import List, Dict, Optional, Union
+import threading
+from typing import Any, List, Dict, Optional, Union
 from typing_extensions import TypedDict
 
+import config
 from net_policy import internal_proxy_enabled
 
 logger = logging.getLogger(__name__)
+
+CONFIG_TIMEOUT_KEY = "qb_api_timeout_seconds"
+_maindata_lock = threading.Lock()
+# base_url -> {"rid": int, "state": dict}：sync/maindata 增量响应只带变化字段，
+# server_state 里的 free_space_on_disk 在增量里根本不出现，必须本地合并缓存。
+_maindata_cache: Dict[str, Dict[str, Any]] = {}
+
+
+def api_timeout() -> float:
+    """读取 qB API 超时（设置页可改），异常退回环境变量默认值。"""
+    try:
+        from database import db
+
+        raw = db.get_config(CONFIG_TIMEOUT_KEY)
+        if raw not in (None, ""):
+            value = float(raw)
+            if 5.0 <= value <= 120.0:
+                return value
+    except Exception:  # noqa: BLE001 - 配置不可用时不能阻断 qB 调用
+        pass
+    return float(getattr(config, "QB_API_TIMEOUT_SECONDS", 20.0) or 20.0)
 
 
 def redact_qb_response_text(value: str) -> str:
@@ -90,19 +113,6 @@ class TorrentInfo(TypedDict, total=False):
 class TorrentFile(TypedDict, total=False):
     """种子文件信息类型"""
     index: int
-    """种子信息类型"""
-    hash: str
-    name: str
-    state: str
-    tags: str
-    total_size: int
-    progress: float
-    category: str
-
-
-class TorrentFile(TypedDict, total=False):
-    """种子文件信息类型"""
-    index: int
     name: str
     size: int
     priority: int
@@ -117,7 +127,7 @@ class ServerState(TypedDict, total=False):
     alltime_ul: int
 
 
-def login(base_url: str, username: str, password: str, timeout: int = 5, verify: bool = True) -> Optional[requests.Session]:
+def login(base_url: str, username: str, password: str, timeout: Optional[float] = None, verify: bool = True) -> Optional[requests.Session]:
     """
     登录 qBittorrent 并返回 Session 对象
     """
@@ -139,7 +149,7 @@ def login(base_url: str, username: str, password: str, timeout: int = 5, verify:
         resp = session.post(
             f"{base_url}/api/v2/auth/login",
             data={'username': username, 'password': password},
-            timeout=timeout
+            timeout=timeout or api_timeout()
         )
         if resp.status_code == 200 and "Ok." in resp.text:
             return session
@@ -167,7 +177,7 @@ def login(base_url: str, username: str, password: str, timeout: int = 5, verify:
 def get_app_version(session: requests.Session, base_url: str) -> Optional[str]:
     """获取 QB 版本号，用于测试连接"""
     try:
-        resp = session.get(f"{base_url}/api/v2/app/version", timeout=5)
+        resp = session.get(f"{base_url}/api/v2/app/version", timeout=api_timeout())
         if resp.status_code in (401, 403):
             logger.warning("QB 会话失效 (status=%s)", resp.status_code)
             return None
@@ -189,7 +199,7 @@ def get_torrents(session: requests.Session, base_url: str, category: Optional[st
         params['tag'] = tag
         
     try:
-        resp = session.get(f"{base_url}/api/v2/torrents/info", params=params, timeout=5)
+        resp = session.get(f"{base_url}/api/v2/torrents/info", params=params, timeout=api_timeout())
         # 403 绝不能返回空列表：调用方会当成「没有种子」，groom 于是静默空转不报错
         _raise_if_auth_failed(resp)
         if resp.ok:
@@ -211,7 +221,7 @@ def get_torrents_by_hashes(session: requests.Session, base_url: str, hashes: Lis
         return []
     try:
         resp = session.get(
-            f"{base_url}/api/v2/torrents/info", params={'hashes': joined}, timeout=5
+            f"{base_url}/api/v2/torrents/info", params={'hashes': joined}, timeout=api_timeout()
         )
         _raise_if_auth_failed(resp)
         if resp.ok:
@@ -255,8 +265,11 @@ def add_magnet(
         # 那样就永远等不到文件列表、选不了片。
         
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/add", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/add", data=data, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         return resp.ok or "Ok" in resp.text
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -266,10 +279,13 @@ def add_magnet(
 def get_torrent_files(session: requests.Session, base_url: str, torrent_hash: str) -> List[TorrentFile]:
     """获取种子文件列表"""
     try:
-        resp = session.get(f"{base_url}/api/v2/torrents/files", params={'hash': torrent_hash}, timeout=5)
+        resp = session.get(f"{base_url}/api/v2/torrents/files", params={'hash': torrent_hash}, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         if resp.ok:
             return _dict_items(resp.json())
         return []
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -285,9 +301,12 @@ def set_file_priority(session: requests.Session, base_url: str, torrent_hash: st
         resp = session.post(
             f"{base_url}/api/v2/torrents/filePrio", 
             data={'hash': torrent_hash, 'id': ids_str, 'priority': priority},
-            timeout=5
+            timeout=api_timeout()
         )
+        _raise_if_auth_failed(resp)
         return resp.ok
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -305,8 +324,11 @@ def set_share_limits(session: requests.Session, base_url: str, hashes: List[str]
         'seedingTimeLimit': seeding_time_limit
     }
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/setShareLimits", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/setShareLimits", data=data, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         return resp.ok
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -320,8 +342,11 @@ def add_tags(session: requests.Session, base_url: str, hashes: List[str], tags: 
         return False
     data = {'hashes': hashes_str, 'tags': tags}
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/addTags", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/addTags", data=data, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         return resp.ok
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -335,8 +360,11 @@ def remove_tags(session: requests.Session, base_url: str, hashes: List[str], tag
         return False
     data = {'hashes': hashes_str, 'tags': tags}
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/removeTags", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/removeTags", data=data, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         return resp.ok
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -344,18 +372,45 @@ def remove_tags(session: requests.Session, base_url: str, hashes: List[str], tag
         return False
 
 def get_server_state(session: requests.Session, base_url: str) -> ServerState:
-    """获取服务器状态 (含磁盘空间)"""
-    try:
-        resp = session.get(f"{base_url}/api/v2/sync/maindata", timeout=5)
-        if resp.ok:
-            data = _dict_value(resp.json())
-            return _dict_value(data.get('server_state'))
-        return {}
-    except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
-        raise
-    except Exception as e:
-        logger.error("获取服务器状态失败: %s", exception_type(e))
-        return {}
+    """获取服务器状态（含磁盘空间）。
+
+    2026-11-17 生产事故：这里原先不带 rid 请求 sync/maindata，qB 每次都返回
+    约 1922 个种子的全量 26MB，耗时 3~8s，而调用超时硬编码 5s —— 磁盘监控
+    和 groom 每轮都 ReadTimeout，日志刷屏。改为增量 rid：首次全量，之后只传
+    变化字段（实测 9B~33KB / 0.01~0.2s）。增量响应的 server_state 不含
+    free_space_on_disk，所以必须把变化字段合并进本地缓存再返回。
+    """
+    key = str(base_url or "")
+    with _maindata_lock:
+        cached = _maindata_cache.get(key) or {}
+        rid = int(cached.get("rid") or 0)
+        state = dict(cached.get("state") or {})
+        try:
+            resp = session.get(
+                f"{base_url}/api/v2/sync/maindata",
+                params={"rid": rid},
+                timeout=api_timeout(),
+            )
+            _raise_if_auth_failed(resp)
+            if resp.ok:
+                data = _dict_value(resp.json())
+                patch = _dict_value(data.get("server_state") or {})
+                if data.get("full_update") or not state:
+                    state = dict(patch)
+                else:
+                    state.update(patch)
+                _maindata_cache[key] = {
+                    "rid": int(data.get("rid") or rid),
+                    "state": state,
+                }
+            return state
+        except QBSessionExpired:
+            raise
+        except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
+            raise
+        except Exception as e:
+            logger.error("获取服务器状态失败: %s", exception_type(e))
+            return state
     
 def pause_torrents(session: requests.Session, base_url: str, hashes: Union[str, List[str]] = "all") -> bool:
     """暂停任务"""
@@ -364,8 +419,11 @@ def pause_torrents(session: requests.Session, base_url: str, hashes: Union[str, 
         return False
     data = {'hashes': hashes_str}
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/pause", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/pause", data=data, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         return resp.ok
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -379,8 +437,11 @@ def resume_torrents(session: requests.Session, base_url: str, hashes: Union[str,
         return False
     data = {'hashes': hashes_str}
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/resume", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/resume", data=data, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         return resp.ok
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -400,7 +461,7 @@ def set_torrent_location(session: requests.Session, base_url: str, hashes: List[
         return False
     data = {'hashes': hashes_str, 'location': location}
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/setLocation", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/setLocation", data=data, timeout=api_timeout())
         _raise_if_auth_failed(resp)
         return resp.ok
     except QBSessionExpired:
@@ -418,8 +479,11 @@ def delete_torrents(session: requests.Session, base_url: str, hashes: List[str],
         return False
     data = {'hashes': hashes_str, 'deleteFiles': 'true' if delete_files else 'false'}
     try:
-        resp = session.post(f"{base_url}/api/v2/torrents/delete", data=data, timeout=5)
+        resp = session.post(f"{base_url}/api/v2/torrents/delete", data=data, timeout=api_timeout())
+        _raise_if_auth_failed(resp)
         return resp.ok
+    except QBSessionExpired:
+        raise
     except (requests.exceptions.RequestException, ConnectionError, TimeoutError, OSError):
         raise
     except Exception as e:
@@ -429,7 +493,7 @@ def delete_torrents(session: requests.Session, base_url: str, hashes: List[str],
 def get_transfer_info(session: requests.Session, base_url: str) -> Dict:
     """获取全局传输信息（下载/上传速度、累计量等）"""
     try:
-        resp = session.get(f"{base_url}/api/v2/transfer/info", timeout=5)
+        resp = session.get(f"{base_url}/api/v2/transfer/info", timeout=api_timeout())
         _raise_if_auth_failed(resp)
         if resp.ok:
             return _dict_value(resp.json())
@@ -445,7 +509,7 @@ def get_transfer_info(session: requests.Session, base_url: str) -> Dict:
 def get_main_data(session: requests.Session, base_url: str) -> Dict:
     """获取主数据（包含server_state和full_update标志）"""
     try:
-        resp = session.get(f"{base_url}/api/v2/sync/maindata", params={'rid': 0}, timeout=5)
+        resp = session.get(f"{base_url}/api/v2/sync/maindata", params={'rid': 0}, timeout=api_timeout())
         # 403 时返回 {} 会让面板显示「全部为 0」，看上去像 qB 空了，实际是会话失效
         _raise_if_auth_failed(resp)
         if resp.ok:

@@ -6,6 +6,7 @@ import scrape_schedule
 from common_utils import redact_log_message
 from scrape_budget import DetailThrottle
 import javbus_path
+import download_policy
 
 # netflav 回落标记：`netflav:actress:<名字>`。
 # javbus 全站反爬时（302 到 /doc/driver-verify 并回 200），内部女优订阅一条都解析不出
@@ -622,7 +623,9 @@ class SubscriptionService:
                     )
                     continue
 
-                best_magnet = self.scraper.select_alive_magnet(magnets, preference=self.magnet_preference)
+                best_magnet = self.scraper.select_alive_magnet(
+                    magnets, preference=download_policy.preferred_resolution(self.db)
+                )
                 if not best_magnet:
                     self.db.save_pending_download(
                         movie_id,
@@ -650,7 +653,7 @@ class SubscriptionService:
                     )
                     continue
 
-                resolution = best_magnet.get("resolution") or self.magnet_preference
+                resolution = best_magnet.get("resolution") or download_policy.preferred_resolution(self.db)
                 queue_title = f"{title} ({resolution})"
                 permission = self.evaluate_download_permission(
                     movie_id,

@@ -6213,19 +6213,19 @@ def test_qb_api_rejects_empty_control_targets_after_normalization(main_module):
 
 
 def test_qb_dashboard_tolerates_dirty_numeric_fields(main_module):
+    original_server_state = main_module.qb_api.get_server_state
     original_main_data = main_module.qb_api.get_main_data
     original_transfer = main_module.qb_api.get_transfer_info
     original_torrents = main_module.qb_api.get_torrents
     original_queue_stats = main_module.db.get_queue_stats
 
-    main_module.qb_api.get_main_data = lambda session, base_url: {
-        "server_state": {
-            "free_space_on_disk": "unknown",
-            "dl_info_speed": "bad-speed",
-            "up_info_speed": -50,
-            "alltime_dl": "not-a-number",
-        }
+    main_module.qb_api.get_server_state = lambda session, base_url: {
+        "free_space_on_disk": "unknown",
+        "dl_info_speed": "bad-speed",
+        "up_info_speed": -50,
+        "alltime_dl": "not-a-number",
     }
+    main_module.qb_api.get_main_data = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("get_main_data should not be called"))
     main_module.qb_api.get_transfer_info = lambda session, base_url: {
         "dl_info_speed": "also-bad",
         "up_info_speed": None,
@@ -6242,6 +6242,7 @@ def test_qb_dashboard_tolerates_dirty_numeric_fields(main_module):
     try:
         dashboard = main_module.build_qb_dashboard(object(), "http://qb.local")
     finally:
+        main_module.qb_api.get_server_state = original_server_state
         main_module.qb_api.get_main_data = original_main_data
         main_module.qb_api.get_transfer_info = original_transfer
         main_module.qb_api.get_torrents = original_torrents
@@ -6257,29 +6258,29 @@ def test_qb_dashboard_tolerates_dirty_numeric_fields(main_module):
 
 
 def test_qb_dashboard_reuses_main_data_without_extra_remote_fetches(main_module):
+    original_server_state = main_module.qb_api.get_server_state
     original_main_data = main_module.qb_api.get_main_data
     original_transfer = main_module.qb_api.get_transfer_info
     original_torrents = main_module.qb_api.get_torrents
     original_queue_stats = main_module.db.get_queue_stats
 
-    main_module.qb_api.get_main_data = lambda session, base_url: {
-        "server_state": {
-            "free_space_on_disk": 1000,
-            "dl_info_speed": 20,
-            "up_info_speed": 10,
-            "alltime_dl": 300,
-        },
-        "torrents": {
-            "hash-a": {"total_size": 250},
-            "hash-b": {"size": 50},
-        },
+    main_module.qb_api.get_server_state = lambda session, base_url: {
+        "free_space_on_disk": 1000,
+        "dl_info_speed": 20,
+        "up_info_speed": 10,
+        "alltime_dl": 300,
     }
+    main_module.qb_api.get_torrents = lambda session, base_url, tag=None: [
+        {"hash": "hash-a", "total_size": 250},
+        {"hash": "hash-b", "size": 50},
+    ]
+    main_module.qb_api.get_main_data = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("get_main_data should not be called"))
     main_module.qb_api.get_transfer_info = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("transfer probe called"))
-    main_module.qb_api.get_torrents = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("torrent probe called"))
     main_module.db.get_queue_stats = lambda: {"pending": 1}
     try:
         dashboard = main_module.build_qb_dashboard(object(), "http://qb.local")
     finally:
+        main_module.qb_api.get_server_state = original_server_state
         main_module.qb_api.get_main_data = original_main_data
         main_module.qb_api.get_transfer_info = original_transfer
         main_module.qb_api.get_torrents = original_torrents

@@ -194,6 +194,9 @@ export const setAuthToken = (token) => {
     } catch {
         // 存储不可用时仅本次会话内无 token
     }
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('bus-terminal:auth-changed'));
+    }
 };
 
 export const clearAuthToken = () => setAuthToken('');
@@ -356,7 +359,7 @@ export const movieApi = {
     // 下载电影 (智能选择)
     downloadMovie: (data) => api.post('/api/download', data),
 
-    // 下载特定磁力链接
+    // 下载特定磁力链接（支持可选透传 movie_id / title / save_path / category）
     downloadMagnet: (data) => api.post('/api/download/magnet', data),
 
     // 获取 qBittorrent 状态
@@ -446,6 +449,14 @@ export const movieApi = {
     getScrapeSchedule: () => api.get('/api/config/schedule').then(r => r?.data ?? {}),
     saveScrapeSchedule: (data) => api.post('/api/config/schedule', data),
 
+    // --- 一天中的定时任务总览（设置页「任务时间轴」）---
+    // 定点时刻 / 周期任务 / 静默窗口 / 下次执行都由后端汇总，前端只负责画。
+    getScheduleOverview: () => api.get('/api/system/schedule-overview').then(r => r?.data ?? {}),
+
+    // --- 热榜下载链路（设置页「热榜下载」）---
+    // 策略 + 投递时刻 + 前置闸门 + 今日战绩，一次拿全。
+    getHotPipeline: () => api.get('/api/jable/hot/pipeline').then(r => r?.data ?? {}),
+
     // --- 全局关键词屏蔽（展示 + 下载双链路）---
     getBlockKeywords: () => api.get('/api/block-keywords').then(r => r?.data ?? {}),
     saveBlockKeywords: (data) => api.post('/api/block-keywords', data),
@@ -480,9 +491,6 @@ export const movieApi = {
         return { success: res?.success !== false, data: Array.isArray(res?.data) ? res.data : [] };
     },
 
-    // --- 统计数据看板 ---
-    getDashboardStats: () => api.get('/api/stats/dashboard'),
-
     // --- 媒体库管理 (以 Jellyfin 为数据源) ---
     getJfLibraries: () => api.get('/api/jellyfin/libraries'),
     getLibrary: (params) => api.get('/api/jellyfin/library', { params }),
@@ -495,10 +503,6 @@ export const movieApi = {
     approveAllAutomationCandidates: (data) => api.post('/api/automation/candidates/approve_all', data),
     approveAutomationCandidate: (candidateId, data) => api.post(`/api/automation/candidates/${encodePathSegment(candidateId)}/approve`, data),
     rejectAutomationCandidate: (candidateId, data) => api.post(`/api/automation/candidates/${encodePathSegment(candidateId)}/reject`, data),
-    deleteJfItems: (data) => api.post('/api/jellyfin/items/delete', data),
-    deleteJfItemsAsync: (data) => api.post('/api/jellyfin/items/delete_async', data),
-    getDeleteProgress: (taskId) => api.get(`/api/jellyfin/delete_progress/${encodePathSegment(taskId)}`),
-    cancelDeleteTask: (taskId) => api.delete(`/api/jellyfin/delete_task/${encodePathSegment(taskId)}`),
     favoriteActorSync: (data) => api.post('/api/jellyfin/favorite_actor', data),
     getJellyfinStats: () => api.get('/api/jellyfin/stats'),
     // 媒体库列表：后端把列表直接摊在信封外（{success, data:[...], preferred_library_id}），
@@ -514,6 +518,7 @@ export const movieApi = {
 
     // --- 健康检查 ---
     healthCheck: () => api.get('/api/health/check'),
+    getHealthDeps: () => api.get('/api/health/deps'),
     getTaskStatus: () => api.get('/api/tasks/status'),
     getExternalTasks: (params = {}) => api.get('/api/tasks/external', { params }),
     getLifecycleMovies: (params = {}) => api.get('/api/lifecycle/movies', { params }),
@@ -530,6 +535,7 @@ export const movieApi = {
         `/api/cleanup/candidates/${encodePathSegment(candidateId)}/reject`,
         data,
     ),
+    executeCleanupCandidates: (data) => api.post('/api/cleanup/candidates/execute', data),
 
     // --- amane 媒体栈对接（方案 C：BusTerminal 不碰文件，靠 API 驱动 amane） ---
     getAmaneStatus: () => api.get('/api/amane/status'),
@@ -554,6 +560,8 @@ export const getSystemSettings = movieApi.getSystemConfig;
 export const saveSystemSettings = movieApi.updateSystemConfig;
 export const getScrapeSchedule = movieApi.getScrapeSchedule;
 export const saveScrapeSchedule = movieApi.saveScrapeSchedule;
+export const getScheduleOverview = movieApi.getScheduleOverview;
+export const getHotPipeline = movieApi.getHotPipeline;
 export const getQBConfig = movieApi.getQBConfig;
 export const saveQBConfig = movieApi.updateQBConfig;
 export const testQBConnection = movieApi.getQBStatus;

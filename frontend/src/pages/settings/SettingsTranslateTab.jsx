@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { getApiErrorMessage, logSafeError, movieApi } from '../../api';
+import { TRANSLATION_PROVIDER_LABELS, labelOf } from '../../utils/displayLabels';
 import SecretInput from './SecretInput';
 
 const formatNumber = (value) => (value == null ? '-' : Number(value).toLocaleString('zh-CN'));
@@ -80,7 +81,7 @@ export default function SettingsTranslateTab({ sysConfig, handleSysChange }) {
                     <div className="control-label-row">
                         <label className="control-label">翻译进度</label>
                         <span className="control-value-badge">
-                            {status?.provider || '-'}
+                            {labelOf(TRANSLATION_PROVIDER_LABELS, status?.provider, '未配置翻译服务')}
                             {status?.model ? ` · ${status.model}` : ''}
                         </span>
                     </div>
@@ -171,6 +172,20 @@ export default function SettingsTranslateTab({ sysConfig, handleSysChange }) {
                                     placeholder="Qwen2.5-14B-Instruct-Abliterated-GGUF:latest"
                                 />
                             </div>
+                            <div className="form-group">
+                                <label
+                                    className="control-label"
+                                    title="一次请求打包多少条标题，默认 10 条；超过 30 条模型容易少回一条导致整批作废"
+                                >每批条数</label>
+                                <input
+                                    type="number"
+                                    min={1}
+                                    max={30}
+                                    className="settings-input policy-number"
+                                    value={sysConfig.ollama_batch_size ?? 10}
+                                    onChange={(e) => handleSysChange('ollama_batch_size', Number(e.target.value))}
+                                />
+                            </div>
                         </div>
                     )}
 
@@ -225,20 +240,20 @@ export default function SettingsTranslateTab({ sysConfig, handleSysChange }) {
                                 <div className="translation-log__entry" key={entry.id}>
                                     <div className="translation-log__head">
                                         <span className={`translation-log__stage translation-log__stage--${entry.stage}`}>
-                                            {STAGE_LABELS[entry.stage] || entry.stage}
+                                            {labelOf(STAGE_LABELS, entry.stage, '处理阶段')}
                                         </span>
                                         <span className="translation-log__ts">
                                             {new Date(entry.ts * 1000).toLocaleString('zh-CN', { hour12: false })}
                                         </span>
-                                        {entry.source && <span>{entry.source}{entry.model ? ` · ${entry.model}` : ''}</span>}
+                                        {entry.source && <span>{labelOf(TRANSLATION_PROVIDER_LABELS, entry.source, '未知来源')}{entry.model ? ` · ${entry.model}` : ''}</span>}
                                         {entry.duration_ms != null && <span>{entry.duration_ms} ms</span>}
                                         {entry.note && <span className="translation-log__note">{entry.note}</span>}
                                     </div>
                                     {entry.request && (
-                                        <div className="translation-log__row"><span>发送</span><pre>{entry.request}</pre></div>
+                                        <div className="translation-log__row"><span>发送内容（原文）</span><pre>{entry.request}</pre></div>
                                     )}
                                     {entry.response && (
-                                        <div className="translation-log__row"><span>返回</span><pre>{entry.response}</pre></div>
+                                        <div className="translation-log__row"><span>返回内容（原文）</span><pre>{entry.response}</pre></div>
                                     )}
                                     {entry.written?.length > 0 && (
                                         <div className="translation-log__row">

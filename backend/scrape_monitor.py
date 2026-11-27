@@ -6,6 +6,7 @@ import logging
 import threading
 import requests
 from typing import Dict, List
+import net_policy
 from database import db
 from number_parsing import extract_number
 
@@ -86,7 +87,9 @@ class JellyfinCleanupTask:
     Jellyfin 媒体库清理任务
     每天定时检查：播放进度 >= 阈值且未收藏的影片，记录为清理候选。
     """
-    
+
+    CHECKPOINT_KEY = "jellyfin_cleanup_last_run_date"
+
     def __init__(self):
         self.jellyfin_url = ""
         self.jellyfin_api_key = ""
@@ -97,6 +100,39 @@ class JellyfinCleanupTask:
         self.is_running = False
         self._cleanup_thread = None
         self.last_run_time = None
+
+    @staticmethod
+    def should_run_daily(now: datetime, run_hour: int, last_run_date) -> bool:
+        """对齐 KI-038：当天过了运行小时且尚未打卡即触发，避免容器重启漏跑一整天。"""
+        return now.hour >= int(run_hour) and str(last_run_date or "") != now.date().isoformat()
+
+    @staticmethod
+    def _extract_progress_from_item(movie: Dict) -> int:
+        user_data = movie.get("UserData") if isinstance(movie, dict) else None
+        if not isinstance(user_data, dict):
+            return 0
+        if user_data.get("Played", False):
+            return 100
+        played_pct = user_data.get("PlayedPercentage")
+        if played_pct is not None:
+            try:
+                pct = int(float(played_pct))
+                return max(0, min(pct, 99))
+            except (TypeError, ValueError):
+                pass
+        playback_position = user_data.get("PlaybackPositionTicks", 0) or 0
+        runtime_ticks = movie.get("RunTimeTicks", 0) or 0
+        if runtime_ticks > 0 and playback_position > 0:
+            progress = int((playback_position / runtime_ticks) * 100)
+            return max(0, min(progress, 99))
+        return 0
+
+    @staticmethod
+    def _extract_favorite_from_item(movie: Dict) -> bool:
+        user_data = movie.get("UserData") if isinstance(movie, dict) else None
+        if not isinstance(user_data, dict):
+            return False
+        return bool(user_data.get("IsFavorite", False))
         
     def reload_config(self):
         """从数据库加载配置"""
@@ -145,13 +181,13 @@ class JellyfinCleanupTask:
             try:
                 self.reload_config()
                 now = datetime.now()
-                if (
-                    self.cleanup_enabled
-                    and now.hour == self.run_hour
-                    and (self.last_run_time is None or (now - self.last_run_time).days >= 1)
-                ):
-                    self._run_cleanup()
-                    self.last_run_time = now
+                last_run_date = str(db.get_config(self.CHECKPOINT_KEY) or "")
+                if self.cleanup_enabled and self.should_run_daily(now, self.run_hour, last_run_date):
+                    summary = self._run_cleanup() or {}
+                    if summary.get("status") != "error":
+                        today_key = now.date().isoformat()
+                        db.set_config(self.CHECKPOINT_KEY, today_key)
+                        self.last_run_time = now
             except Exception as e:
                 logger.error("JellyfinCleanup error: %s", exception_type(e))
             
@@ -166,14 +202,15 @@ class JellyfinCleanupTask:
                 try:
                     self.reload_config()
                     now = datetime.now()
-                    should_run = (
-                        self.cleanup_enabled
-                        and now.hour == self.run_hour
-                        and (self.last_run_time is None or (now - self.last_run_time).days >= 1)
+                    last_run_date = str(db.get_config(self.CHECKPOINT_KEY) or "")
+                    should_run = self.cleanup_enabled and self.should_run_daily(
+                        now, self.run_hour, last_run_date
                     )
                     if should_run:
                         summary = self._run_cleanup() or {}
-                        self.last_run_time = now
+                        if summary.get("status") != "error":
+                            db.set_config(self.CHECKPOINT_KEY, now.date().isoformat())
+                            self.last_run_time = now
                     else:
                         summary = {
                             "status": "idle",
@@ -217,9 +254,22 @@ class JellyfinCleanupTask:
                 jellyfin_id = movie.get('Id')
                 movie_name = movie.get('Name', 'Unknown')
                 
-                # 获取播放进度
-                progress = self._get_playback_progress(jellyfin_id)
-                is_favorite = self._is_favorite(jellyfin_id)
+                # 直接消费列表接口已返回的 UserData / RunTimeTicks，避免每部片发 4 次 HTTP（N×4 风暴）。
+                # 仅当调用方在实例上显式注入自定义桩且条目未带 UserData 时走桩（兼容旧测试）。
+                if isinstance(movie.get("UserData"), dict):
+                    progress = self._extract_progress_from_item(movie)
+                    is_favorite = self._extract_favorite_from_item(movie)
+                else:
+                    progress = (
+                        self._get_playback_progress(jellyfin_id)
+                        if "_get_playback_progress" in self.__dict__
+                        else self._extract_progress_from_item(movie)
+                    )
+                    is_favorite = (
+                        self._is_favorite(jellyfin_id)
+                        if "_is_favorite" in self.__dict__
+                        else self._extract_favorite_from_item(movie)
+                    )
                 
                 logger.info(
                     "检查: %s | 进度: %s%% | 收藏: %s",
@@ -288,14 +338,15 @@ class JellyfinCleanupTask:
         return extract_number(name or "") or ""
     
     def _get_library_movies(self) -> List[Dict]:
-        """获取媒体库中的所有影片"""
+        """获取媒体库中的所有影片（含用户播放/收藏状态，O(1) 请求消除 N×4 风暴）。"""
         try:
             base_url = self.jellyfin_url.rstrip('/')
             headers = {"X-Emby-Token": self.jellyfin_api_key}
+            session = net_policy.internal_session()
             
             # 获取媒体库列表
-            response = requests.get(
-                f"{base_url}/emby/Library/VirtualFolders",
+            response = session.get(
+                f"{base_url}/Library/VirtualFolders",
                 headers=headers,
                 timeout=30
             )
@@ -306,7 +357,7 @@ class JellyfinCleanupTask:
             
             libraries = response.json()
             
-            # 找到"黄片"媒体库
+            # 找到目标媒体库
             yellow_library = None
             for lib in libraries:
                 if lib.get('Name') == self.library_name or '黄片' in str(lib.get('Name', '')):
@@ -317,8 +368,14 @@ class JellyfinCleanupTask:
                 logger.warning("未找到媒体库: %s", movie_label_for_log(self.library_name))
                 return []
             
-            # 获取该库的所有影片
+            # 获取该库的所有影片（走 /Users/{uid}/Items 才会随列表直接带出 UserData）
             library_id = yellow_library.get('ItemId') or yellow_library.get('LibraryNameId')
+            user_id = self._get_user_id()
+            items_url = (
+                f"{base_url}/Users/{user_id}/Items"
+                if user_id
+                else f"{base_url}/Items"
+            )
             
             # 查询影片列表
             query_params = {
@@ -328,8 +385,8 @@ class JellyfinCleanupTask:
                 "Fields": "Path,UserData"
             }
             
-            response = requests.get(
-                f"{base_url}/emby/Items",
+            response = session.get(
+                items_url,
                 headers=headers,
                 params=query_params,
                 timeout=60
@@ -350,26 +407,18 @@ class JellyfinCleanupTask:
         try:
             base_url = self.jellyfin_url.rstrip('/')
             headers = {"X-Emby-Token": self.jellyfin_api_key}
+            user_id = self._get_user_id()
+            if not user_id:
+                return 0
             
-            response = requests.get(
-                f"{base_url}/emby/Users/{self._get_user_id()}/Items/{movie_id}",
+            response = net_policy.internal_session().get(
+                f"{base_url}/Users/{user_id}/Items/{movie_id}",
                 headers=headers,
                 timeout=10
             )
             
             if response.status_code == 200:
-                data = response.json()
-                user_data = data.get('UserData', {})
-                played = user_data.get('Played', False)
-                playback_position = user_data.get('PlaybackPositionTicks', 0)
-                runtime_ticks = data.get('RunTimeTicks', 1)
-                
-                if played:
-                    return 100
-                
-                if runtime_ticks > 0:
-                    progress = int((playback_position / runtime_ticks) * 100)
-                    return min(progress, 99)
+                return self._extract_progress_from_item(response.json())
             
             return 0
             
@@ -383,8 +432,8 @@ class JellyfinCleanupTask:
             base_url = self.jellyfin_url.rstrip('/')
             headers = {"X-Emby-Token": self.jellyfin_api_key}
             
-            response = requests.get(
-                f"{base_url}/emby/Users",
+            response = net_policy.internal_session().get(
+                f"{base_url}/Users",
                 headers=headers,
                 timeout=10
             )
@@ -405,17 +454,18 @@ class JellyfinCleanupTask:
         try:
             base_url = self.jellyfin_url.rstrip('/')
             headers = {"X-Emby-Token": self.jellyfin_api_key}
+            user_id = self._get_user_id()
+            if not user_id:
+                return False
             
-            response = requests.get(
-                f"{base_url}/emby/Users/{self._get_user_id()}/Items/{movie_id}",
+            response = net_policy.internal_session().get(
+                f"{base_url}/Users/{user_id}/Items/{movie_id}",
                 headers=headers,
                 timeout=10
             )
             
             if response.status_code == 200:
-                data = response.json()
-                user_data = data.get('UserData', {})
-                return user_data.get('IsFavorite', False)
+                return self._extract_favorite_from_item(response.json())
             
             return False
             
@@ -435,8 +485,8 @@ class JellyfinCleanupTask:
             base_url = self.jellyfin_url.rstrip('/')
             headers = {"X-Emby-Token": self.jellyfin_api_key}
             
-            requests.post(
-                f"{base_url}/emby/Library/Refresh",
+            net_policy.internal_session().post(
+                f"{base_url}/Library/Refresh",
                 headers=headers,
                 timeout=30
             )

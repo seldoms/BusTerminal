@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowRight, ChevronLeft, ChevronRight, History, RefreshC
 import { Link } from 'react-router-dom';
 import { getApiErrorMessage, logSafeError, movieApi } from '../api';
 import ContentContainer from '../components/ContentContainer';
+import { CLEANUP_REASON_LABELS, DECISION_ACTOR_LABELS, labelOf } from '../utils/displayLabels';
 import './LifecyclePage.css';
 
 const PAGE_SIZE = 50;
@@ -12,8 +13,8 @@ const DIMENSIONS = [
     { value: 'discovery_status', label: '发现', statuses: ['unknown', 'discovered'] },
     { value: 'decision_status', label: '决策', statuses: ['pending', 'candidate', 'approved', 'rejected', 'blocked'] },
     { value: 'download_status', label: '下载', statuses: ['unknown', 'queued', 'waiting_external_service', 'downloaded', 'delivered', 'blocked', 'failed'] },
-    { value: 'organize_status', label: '整理', statuses: ['pending', 'organizing', 'completed', 'failed', 'blocked'] },
-    { value: 'jellyfin_status', label: 'Jellyfin', statuses: ['unknown', 'indexed', 'watched', 'unwatched', 'favorite', 'not_favorite'] },
+    { value: 'organize_status', label: '整理', statuses: ['pending', 'organizing', 'completed', 'failed', 'not_found', 'blocked'] },
+    { value: 'jellyfin_status', label: 'Jellyfin', statuses: ['unknown', 'pending', 'visible', 'indexed', 'watched', 'unwatched', 'favorite', 'not_favorite'] },
     { value: 'cleanup_status', label: '清理', statuses: ['none', 'candidate', 'approved', 'rejected', 'completed'] },
 ];
 
@@ -289,10 +290,10 @@ function LifecycleEvent({ event }) {
                 </div>
             )}
             <div className="lifecycle-event-meta">
-                {event.source && <span>来源 {event.source}</span>}
+                {event.source && <span>来源 {labelOf(DECISION_ACTOR_LABELS, event.source, '系统自动')}</span>}
                 {event.execution_result && <span>结果 {resultLabel(event.execution_result)}</span>}
             </div>
-            {event.reason && <p>{event.reason}</p>}
+            {event.reason && <p>{labelOf(CLEANUP_REASON_LABELS, event.reason, '暂无原因说明')}</p>}
             {event.error_summary && <p className="lifecycle-event-error">{event.error_summary}</p>}
         </article>
     );
@@ -321,7 +322,7 @@ function parseStatusObject(value) {
 }
 
 function dimensionLabel(value) {
-    return DIMENSIONS.find(item => item.value === value)?.label || value || '状态';
+    return DIMENSIONS.find(item => item.value === value)?.label || '未知维度';
 }
 
 function statusLabel(value) {
@@ -329,15 +330,16 @@ function statusLabel(value) {
         unknown: '未知', none: '无', pending: '待处理', discovered: '已发现', candidate: '候选',
         approved: '已批准', rejected: '已拒绝', blocked: '已阻止', queued: '已排队',
         waiting_external_service: '等待外部服务', downloaded: '已下载', delivered: '已投放',
-        failed: '失败', organizing: '整理中', completed: '已完成', indexed: '已入库',
+        failed: '失败', not_found: '未找到', organizing: '整理中', completed: '已完成',
+        visible: '已可见', indexed: '已入库',
         watched: '已观看', unwatched: '未观看', favorite: '已收藏', not_favorite: '未收藏',
     };
-    return labels[value] || value || '-';
+    return labelOf(labels, value, '未知状态');
 }
 
 function statusTone(value) {
-    if (['failed', 'blocked', 'rejected'].includes(value)) return 'danger';
-    if (['discovered', 'approved', 'downloaded', 'delivered', 'completed', 'indexed', 'watched', 'favorite'].includes(value)) return 'success';
+    if (['failed', 'not_found', 'blocked', 'rejected'].includes(value)) return 'danger';
+    if (['discovered', 'approved', 'downloaded', 'delivered', 'completed', 'visible', 'indexed', 'watched', 'favorite'].includes(value)) return 'success';
     if (['candidate', 'queued', 'waiting_external_service', 'organizing', 'pending'].includes(value)) return 'warning';
     return 'muted';
 }
@@ -357,7 +359,7 @@ function eventTypeLabel(value) {
         jellyfin_indexed: 'Jellyfin 入库',
         cleanup_candidate_created: '生成清理候选',
     };
-    return labels[value] || String(value || '事件').replaceAll('_', ' ');
+    return labelOf(labels, value, '未知事件');
 }
 
 function resultLabel(value) {

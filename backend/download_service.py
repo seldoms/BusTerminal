@@ -811,6 +811,10 @@ class DownloadService:
                 # 拿一个空列表回去让 groom 以为「qB 里没种子」然后静默空转。
                 session, base_url, torrents = self.fetch_torrents(tag="jav")
                 if not session:
+                    self.task_registry.mark_heartbeat(
+                        "groom_torrents_task",
+                        summary={"qb_connected": False, "torrent_count": 0},
+                    )
                     if self.stop_event.wait(self.config.GROOM_TASK_INTERVAL):
                         break
                     continue

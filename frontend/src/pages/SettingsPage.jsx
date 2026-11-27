@@ -13,7 +13,7 @@ import {
     Ban,
     Clock,
     RotateCcw,
-    ListChecks
+    Flame
 } from 'lucide-react';
 import './SettingsPage.css';
 import './SettingsPage.unslop.css';
@@ -28,13 +28,16 @@ import {
     getCacheStats,
     cleanCache,
     invalidateCache,
-    warmupCache
+    warmupCache,
+    getApiErrorMessage,
+    logSafeError
 } from '../api';
 
 // Tab 子组件
 import SettingsLayoutTab from './settings/SettingsLayoutTab';
 import SettingsCacheTab from './settings/SettingsCacheTab';
 import SettingsEngineTab from './settings/SettingsEngineTab';
+import SettingsHotTab from './settings/SettingsHotTab';
 import SettingsNetworkTab from './settings/SettingsNetworkTab';
 import SettingsTranslateTab from './settings/SettingsTranslateTab';
 import SettingsJellyfinTab from './settings/SettingsJellyfinTab';
@@ -48,6 +51,7 @@ const CATEGORIES = [
     { id: 'cache', label: '缓存与性能', icon: Database, desc: '磁盘已用与图表数据清理' },
     { id: 'schedule', label: '抓取节奏', icon: Clock, desc: '首页/榜单、订阅、字幕、元数据的频率' },
     { id: 'engine', label: '下载客户端', icon: HardDrive, desc: 'qBittorrent 参数与限速' },
+    { id: 'hot', label: '热榜下载', icon: Flame, desc: '榜单周期、触发时刻与投递闸门' },
     { id: 'network', label: '网络与代理', icon: Globe, desc: '节点代理与自动域名轮询' },
     { id: 'block', label: '关键词屏蔽', icon: Ban, desc: '全局屏蔽词：展示与下载双链路拦截' },
     { id: 'translate', label: '多语言翻译', icon: Languages, desc: '百度/Google 翻译服务' },
@@ -67,7 +71,6 @@ export default function SettingsPage() {
     const [savedSysConfig, setSavedSysConfig] = useState({});
     const [loadingSys, setLoadingSys] = useState(true);
     const [savingSys, setSavingSys] = useState(false);
-    const [showDirtyDetail, setShowDirtyDetail] = useState(false);
 
     const dirtyKeys = useMemo(() => {
         const keys = new Set([...Object.keys(savedSysConfig), ...Object.keys(sysConfig)]);
@@ -90,9 +93,9 @@ export default function SettingsPage() {
     const [cacheInvalidating, setCacheInvalidating] = useState(false);
     const [cacheWarming, setCacheWarming] = useState(false);
 
-    // 1. 加载系统配置
-    const loadSystemSettings = useCallback(async () => {
-        setLoadingSys(true);
+    // 1. 加载系统配置（silent=true 用于保存后静默回读，避免整页闪白重挂载）
+    const loadSystemSettings = useCallback(async ({ silent = false } = {}) => {
+        if (!silent) setLoadingSys(true);
         try {
             const data = await getSystemSettings();
             if (data) {
@@ -103,7 +106,7 @@ export default function SettingsPage() {
             console.error('加载系统配置失败:', err);
             showToast('加载系统配置失败', 'error');
         } finally {
-            setLoadingSys(false);
+            if (!silent) setLoadingSys(false);
         }
     }, [showToast]);
 
@@ -173,7 +176,6 @@ export default function SettingsPage() {
 
     const handleDiscardSys = () => {
         setSysConfig({ ...savedSysConfig });
-        setShowDirtyDetail(false);
         showToast('已放弃未保存的改动');
     };
 
@@ -193,13 +195,13 @@ export default function SettingsPage() {
                 } else {
                     setSavedSysConfig({ ...sysConfig });
                 }
-                setShowDirtyDetail(false);
-                loadSystemSettings();
+                loadSystemSettings({ silent: true });
             } else {
-                showToast(res?.message || '保存设置失败', 'error');
+                showToast(getApiErrorMessage(res, '保存设置失败'), 'error');
             }
         } catch (err) {
-            showToast('保存请求异常', 'error');
+            logSafeError('Save system settings failed', err);
+            showToast(getApiErrorMessage(err, '保存请求异常'), 'error');
         } finally {
             setSavingSys(false);
         }
@@ -244,10 +246,10 @@ export default function SettingsPage() {
         } catch (err) {
             logSafeError('Save QB config failed', err);
             // 422 的 detail 里是具体哪个字段不合法，比泛泛的「保存失败」有用得多
-            const detail = err?.detail;
+            const detail = err?.response?.data?.detail ?? err?.detail;
             const fieldMsg = Array.isArray(detail)
                 ? detail.map(d => `${(d.loc || []).slice(1).join('.')}: ${d.msg}`).join('；')
-                : null;
+                : (typeof detail === 'string' && detail.trim() ? detail.trim() : null);
             showToast(fieldMsg || getApiErrorMessage(err, '保存 qB 配置失败'), 'error');
         } finally {
             setSavingQB(false);
@@ -286,12 +288,14 @@ export default function SettingsPage() {
         setCacheCleaning(true);
         try {
             const res = await cleanCache();
-            if (res) {
+            if (res && res.success !== false) {
                 showToast('缓存清理整理成功', 'success');
                 fetchCacheStatsData();
+            } else {
+                showToast(getApiErrorMessage(res, '缓存整理失败'), 'error');
             }
         } catch (err) {
-            showToast('缓存整理异常', 'error');
+            showToast(getApiErrorMessage(err, '缓存整理异常'), 'error');
         } finally {
             setCacheCleaning(false);
         }
@@ -300,13 +304,15 @@ export default function SettingsPage() {
     const handleCacheInvalidation = async () => {
         setCacheInvalidating(true);
         try {
-            const res = await invalidateCache(cacheInvalidationCategory);
-            if (res) {
+            const res = await invalidateCache({ category: cacheInvalidationCategory });
+            if (res && res.success !== false) {
                 showToast(`分类 [${cacheInvalidationCategory}] 缓存已失效`, 'success');
                 fetchCacheStatsData();
+            } else {
+                showToast(getApiErrorMessage(res, '缓存失效操作失败'), 'error');
             }
         } catch (err) {
-            showToast('操作失败', 'error');
+            showToast(getApiErrorMessage(err, '操作失败'), 'error');
         } finally {
             setCacheInvalidating(false);
         }
@@ -316,12 +322,14 @@ export default function SettingsPage() {
         setCacheWarming(true);
         try {
             const res = await warmupCache();
-            if (res) {
+            if (res && res.success !== false) {
                 showToast('常用图片预热任务提交成功', 'success');
                 fetchCacheStatsData();
+            } else {
+                showToast(getApiErrorMessage(res, '预热提交失败'), 'error');
             }
         } catch (err) {
-            showToast('预热提交失败', 'error');
+            showToast(getApiErrorMessage(err, '预热提交失败'), 'error');
         } finally {
             setCacheWarming(false);
         }
@@ -338,28 +346,6 @@ export default function SettingsPage() {
 
     return (
         <div className="container settings-hub-container" ref={hubRef}>
-            {/* 台账抬头：数字全部来自真实状态，不写死 */}
-            <div className="settings-masthead">
-                <div className="settings-masthead__id">
-                    <h1 className="settings-masthead__title">设置 · BusTerminal</h1>
-                    <span className="settings-masthead__meta">配置台账 / 本地生效</span>
-                </div>
-                <div className="settings-masthead__figures">
-                    <div className="settings-masthead__fig">
-                        <span className="settings-masthead__num">{CATEGORIES.length}</span>
-                        <span className="settings-masthead__cap">配置分类</span>
-                    </div>
-                    <div className="settings-masthead__fig">
-                        <span className="settings-masthead__num">{Object.keys(sysConfig).length}</span>
-                        <span className="settings-masthead__cap">已加载键</span>
-                    </div>
-                    <div className="settings-masthead__fig is-accent">
-                        <span className="settings-masthead__num">{dirtyKeys.length}</span>
-                        <span className="settings-masthead__cap">未保存</span>
-                    </div>
-                </div>
-            </div>
-
             <div className="settings-dual-layout">
                 {/* 01–10 索引导航，说明只留在 tooltip */}
                 <div className="settings-sidebar-nav">
@@ -420,7 +406,7 @@ export default function SettingsPage() {
                         />
                     )}
 
-                    {activeTab === 'schedule' && <SettingsScheduleTab />}
+                    {activeTab === 'schedule' && <SettingsScheduleTab onNavigate={setActiveTab} />}
 
                     {activeTab === 'engine' && (
                         <SettingsEngineTab
@@ -433,6 +419,14 @@ export default function SettingsPage() {
                             qbStatus={qbStatus}
                             sysConfig={sysConfig}
                             handleSysChange={handleSysChange}
+                        />
+                    )}
+
+                    {activeTab === 'hot' && (
+                        <SettingsHotTab
+                            sysConfig={sysConfig}
+                            handleSysChange={handleSysChange}
+                            onNavigate={setActiveTab}
                         />
                     )}
 
@@ -472,32 +466,12 @@ export default function SettingsPage() {
                 </div>
             </div>
 
-            {/* 只在真的有未保存改动时出现；清单是实际会提交的键，不是设计稿数字 */}
+            {/* 只在真的有未保存改动时出现 */}
             {dirtyKeys.length > 0 && (
                 <div className="settings-dirty">
-                    {showDirtyDetail && (
-                        <div className="settings-dirty-bar__detail">
-                            <p className="settings-dirty-bar__note">
-                                以下 {dirtyKeys.length} 个键将随本次保存写入配置表，保存后回读校验：
-                            </p>
-                            <div className="settings-dirty-bar__keys">
-                                {dirtyKeys.map((key) => (
-                                    <span className="settings-dirty-bar__key" key={key}>{key}</span>
-                                ))}
-                            </div>
-                        </div>
-                    )}
                     <div className="settings-dirty-bar">
                         <span className="settings-dirty-bar__count">{dirtyKeys.length}</span>
                         <span className="settings-dirty-bar__text">项未保存</span>
-                        <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => setShowDirtyDetail((v) => !v)}
-                        >
-                            <ListChecks size={14} strokeWidth={1.5} />
-                            {showDirtyDetail ? '收起' : '查看明细'}
-                        </button>
                         <span className="settings-dirty-bar__spacer" />
                         <button type="button" className="btn btn-sm" onClick={handleDiscardSys}>
                             <RotateCcw size={14} strokeWidth={1.5} /> 放弃

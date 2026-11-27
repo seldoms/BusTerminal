@@ -9,11 +9,8 @@
 # 不需要本地先 build。要改用自己构建的镜像，在 .env 里设 BUS_TERMINAL_IMAGE。
 #
 # 与仓库里其它 compose 的区别：
-#   - docker-compose.yml         本机开发用（含 139/NAS 的历史端口与本地路径）
-#   - docker-compose_nas.yml     自家 NAS 精简版
+#   - docker-compose.yml            本机开发用（含 139/NAS 的历史端口与本地路径）
 #   - docker-compose.fullstack.yml  全栈版：连 qB / amane / Jellyfin / PG 一起装
-#   - docker-compose.run.yml/.nas.yml  早已废弃：它把前后端拆成两个容器，
-#     而现在后端会直接托管前端产物（/app/static），拆开反而跑不起来
 #   - **本文件**面向"第一次装的人"，路径与端口全部可配，默认值安全
 #
 # 首次启动必读：BUS_TERMINAL_ALLOW_SCHEMA_MIGRATION=true 不能去掉。
@@ -47,6 +44,8 @@ services:
       - BUS_TERMINAL_ALLOW_SCHEMA_MIGRATION=${BUS_TERMINAL_ALLOW_SCHEMA_MIGRATION:-true}
       # 登录鉴权。首次部署 true（用 /setup 建管理员）；仅局域网试用可设 false
       - REQUIRE_AUTH=${REQUIRE_AUTH:-true}
+      # 可选：库内敏感配置加密密钥（AES-256-GCM，建议 openssl rand -base64 32；留空则明文入库）
+      - BUS_TERMINAL_CONFIG_SECRET=${BUS_TERMINAL_CONFIG_SECRET:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       # 数据库：留空则回退到 /app/data/movies.db（SQLite，够单机试用）
       - DATABASE_URL=${DATABASE_URL:-}

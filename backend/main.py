@@ -16,6 +16,8 @@ from datetime import date, datetime, timedelta
 
 # Centralized configuration module.
 import config
+# 出网 DNS 自动降级（不改容器 resolv.conf，配置在设置页 06）。
+import dns_fallback
 
 # 400MB 以下视频 = 碎片/广告：阈值与判定只在 media_policy 一处定义。
 import media_policy
@@ -49,6 +51,9 @@ from netflav_scraper import netflav_scraper
 import qb_api
 import subtitle_fetcher
 import scrape_schedule
+import schedule_overview
+import qb_quiet_hours
+import download_policy
 import translation_log
 from scrape_budget import SUBSCRIPTION_LIST_THROTTLE_KEY, DetailThrottle
 import javbus_path
@@ -280,6 +285,12 @@ def get_jellyfin_webhook_token() -> str:
 def validate_jellyfin_webhook_request(request: Optional[Request]) -> None:
     expected_token = get_jellyfin_webhook_token()
     if not expected_token:
+        if auth_service.auth_required():
+            logger.warning(
+                "Jellyfin webhook rejected: auth is enabled but %s is not configured",
+                JELLYFIN_WEBHOOK_TOKEN_ENV,
+            )
+            raise HTTPException(status_code=403, detail="jellyfin_webhook_token_not_configured")
         return
     if request is None:
         raise HTTPException(status_code=403, detail="jellyfin_webhook_token_required")
@@ -992,6 +1003,19 @@ async def get_jable_hot_movies(
     except Exception as e:
         logger.error("Jable hot movies fetch failed: %s", safe_exception_label(e))
         raise HTTPException(status_code=500, detail="jable_hot_fetch_failed")
+
+@app.get("/api/jable/hot/pipeline")
+async def get_jable_hot_pipeline():
+    """热榜下载链路的完整状态：策略 + 投递时刻 + 前置闸门 + 今日战绩。
+
+    设置页「热榜下载」面板的**唯一**数据源。这里的每一项都直接向源头要：
+    策略读 `download_policy`、时刻读 `scrape_schedule`、闸门读
+    `automation_service.get_settings()` 与 `qb_quiet_hours`、战绩读 `jable_hot_list`。
+    页面自己不再猜「为什么没下载下来」。
+    """
+    data = await run_in_threadpool(build_hot_pipeline_payload)
+    return {"success": True, "data": data}
+
 
 @app.get("/api/jable/search_magnet")
 async def search_jable_magnet(
@@ -1962,6 +1986,9 @@ def active_image_downloader_task():
 
 @app.on_event("startup")
 async def startup_event():
+    # 尽早装 DNS 兜底：后面所有出网请求（含启动时的依赖巡检）都能覆盖到。
+    dns_fallback.install()
+
     # 库内敏感配置（Jellyfin API Key / qB 口令 / amane token 等）只在**写入时**加密
     # （见 database._encrypt_config_value），所以没配 BUS_TERMINAL_CONFIG_SECRET、
     # 或密钥是后补的，库里就会留着明文。这里启动时点一次名：不拦截启动（老部署
@@ -2011,6 +2038,19 @@ async def startup_event():
     # 一并禁掉：那个开关的本意是压住启动时的爬虫/预热（NAS 上外网走路由器、CPU 也弱，
     # 没必要开机就抓一批），但它把 groom 一起挡住的话，下完的种子永远不会被投递到
     # amane 库内，入库闭环直接断掉（2026-10-10 实测：external_tasks 恒为 0 就是这个原因）。
+    #
+    # 启动预热（KI-085）：qB 的 sync/maindata 首次不带 rid 会全量返回约 1922 个种子
+    # （26MB / 6~8s），get_torrents 另拉 14MB。若与 groom / junk / disk 三个后台任务
+    # 同时发起，公网反代带宽被占满，20s 内谁都回不来 → 启动第一分钟刷 ReadTimeout。
+    # 这里在任务线程启动**之前**同步做一次，把 rid 缓存和会话建好；失败只告警不拦启动。
+    try:
+        _warm_session, _warm_base = get_qb_session()
+        if _warm_session:
+            qb_api.get_server_state(_warm_session, _warm_base)
+            logger.info("qB startup warmup done (sync/maindata cached with rid)")
+    except Exception as _warm_exc:
+        logger.warning("qB startup warmup skipped: %s", safe_exception_label(_warm_exc))
+
     start_background_task(
         "groom_torrents_task",
         groom_torrents_task,
@@ -2368,6 +2408,168 @@ def get_disk_threshold_bytes() -> float:
         return float(config.DISK_SPACE_THRESHOLD)
     return threshold_gb * (1024 ** 3)
 
+
+# 热榜条目的状态 → 给人看的说法。顺序即设置页面板里的展示顺序。
+HOT_STATUS_ORDER = (
+    "pending", "submitted", "downloaded", "candidate",
+    "blocked", "failed_no_magnet", "failed_not_found", "failed_error",
+)
+HOT_STATUS_LABELS = {
+    "pending": "待处理",
+    "submitted": "已提交下载",
+    "downloaded": "已在库",
+    "candidate": "待人工审批",
+    "blocked": "被策略拦下",
+    "failed_no_magnet": "无合适磁力",
+    "failed_not_found": "站点查不到",
+    "failed_error": "处理出错",
+}
+
+
+def _hot_status_rows(by_status: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """把 {status: count} 排成固定顺序的行，未知状态附在最后。"""
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    for key in HOT_STATUS_ORDER:
+        count = int((by_status or {}).get(key) or 0)
+        rows.append({"key": key, "label": HOT_STATUS_LABELS.get(key, key), "count": count})
+        seen.add(key)
+    for key, count in sorted((by_status or {}).items()):
+        if key in seen:
+            continue
+        rows.append({"key": key, "label": key, "count": int(count or 0)})
+    return rows
+
+
+def build_hot_pipeline_payload() -> Dict[str, Any]:
+    """热榜下载链路快照。设置页「热榜下载」面板和任务时间轴共用这一份口径。"""
+    now = qb_quiet_hours.local_now()
+    today_start = get_today_start_ts()
+
+    try:
+        automation = get_automation_service().get_settings()
+    except Exception as exc:
+        logger.warning("hot pipeline: automation settings unavailable: %s", safe_exception_label(exc))
+        automation = {}
+
+    auto_download_enabled = bool(automation.get("auto_download_enabled"))
+    automation_mode = str(automation.get("automation_mode") or "suggest")
+
+    try:
+        quiet_active = qb_quiet_hours.is_active_now(db, now)
+        quiet_cfg = qb_quiet_hours.load_config(db)
+    except Exception:
+        quiet_active = False
+        quiet_cfg = {"enabled": False, "windows": []}
+
+    try:
+        queued_today = db.count_download_queue_since(today_start, automated_only=True)
+    except Exception:
+        queued_today = 0
+
+    daily_limit = get_auto_download_daily_limit()
+    stats_today = db.get_jable_hot_stats(today_start)
+    stats_all = db.get_jable_hot_stats(None)
+
+    slots = scrape_schedule.time_slots("jable_hot", db)
+    last_slot = str(db.get_config("jable_hot_last_slot") or "")
+    next_slot_at = None
+    next_slot_label = None
+    for slot in sorted(slots):
+        minutes = schedule_overview.minutes_of_day(slot)
+        if minutes < 0:
+            continue
+        at = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(minutes=minutes)
+        if at <= now:
+            at += timedelta(days=1)
+        if next_slot_at is None or at.isoformat() < next_slot_at:
+            next_slot_at = at.isoformat(timespec="seconds")
+            next_slot_label = schedule_overview.human_gap((at - now).total_seconds())
+            # human_gap 返回「不到 1 分钟」时不该再拼「后」
+            if not next_slot_label.startswith("不到"):
+                next_slot_label += "后"
+
+    windows = []
+    for window in quiet_cfg.get("windows") or []:
+        if window.get("all_day"):
+            windows.append({"label": "全天", "days": window.get("days") or []})
+        else:
+            windows.append({
+                "label": "%s–%s" % (window.get("start"), window.get("end")),
+                "days": window.get("days") or [],
+            })
+
+    gates = [
+        {
+            "key": "auto_download_enabled",
+            "label": "自动下载总闸",
+            "ok": auto_download_enabled,
+            "value": "开启" if auto_download_enabled else "关闭",
+            "hint": "关闭时热榜只会挑出候选，不会真的投给 qB",
+            "tab": "integrate",
+        },
+        {
+            "key": "automation_mode",
+            "label": "自动化模式",
+            "ok": automation_mode == "auto_approve_low_risk",
+            "value": automation_mode,
+            "hint": "必须是 auto_approve_low_risk 才会自动放行低风险下载",
+            "tab": "integrate",
+        },
+        {
+            "key": "qb_quiet_hours",
+            "label": "静默窗口",
+            "ok": not quiet_active,
+            "value": "静默中" if quiet_active else ("已配置" if quiet_cfg.get("enabled") else "未启用"),
+            "hint": "静默期内热榜仍会发现新片，但下载会被闸门挡下",
+            "tab": "engine",
+        },
+        {
+            "key": "daily_limit",
+            "label": "每日自动下载上限",
+            "ok": daily_limit < 0 or queued_today < daily_limit,
+            "value": "不限" if daily_limit < 0 else "%d / %d" % (queued_today, daily_limit),
+            "hint": "今日已入队的自动化下载数 / 上限；-1 表示不限制",
+            "tab": "hot",
+        },
+    ]
+
+    return {
+        "enabled": get_bool_config(
+            "jable_hot_auto_download", bool(getattr(config, "JABLE_HOT_AUTO_DOWNLOAD", False))
+        ),
+        "policy": {
+            "periods": download_policy.hot_periods(db),
+            "items_per_period": download_policy.hot_items_limit(db),
+            "pending_limit": download_policy.hot_pending_limit(db),
+            "fill_second_page": download_policy.hot_fill_second_page(db),
+            "preferred_resolution": download_policy.preferred_resolution(db),
+            "daily_limit": daily_limit,
+            "resolutions": list(download_policy.RESOLUTIONS),
+            "all_periods": list(download_policy.HOT_PERIODS),
+        },
+        "slots": slots,
+        "last_slot": last_slot,
+        "next_slot_at": next_slot_at,
+        "next_slot_label": next_slot_label,
+        "quiet": {
+            "active": quiet_active,
+            "enabled": bool(quiet_cfg.get("enabled")),
+            "windows": windows,
+        },
+        "gates": gates,
+        "stats": {
+            "today": {"total": stats_today["total"], "rows": _hot_status_rows(stats_today["by_status"])},
+            "all_time": {"total": stats_all["total"], "rows": _hot_status_rows(stats_all["by_status"])},
+            "last_added_at": (
+                datetime.fromtimestamp(float(stats_all["last_added_at"])).isoformat(timespec="seconds")
+                if stats_all.get("last_added_at") else None
+            ),
+        },
+        "now": now.isoformat(timespec="seconds"),
+    }
+
+
 def queue_actress_metadata_from_detail(detail: Optional[Dict], source: str = "download_detail") -> int:
     return get_actress_service().queue_metadata_from_detail(detail, source)
 
@@ -2430,6 +2632,7 @@ def get_qb_service() -> QBService:
             normalize_qb_category=normalize_qb_category,
             run_jav_file_filter_once=run_jav_file_filter_once,
             control_all_confirmation=QB_CONTROL_ALL_CONFIRMATION,
+            safe_exception_label=safe_exception_label,
         )
     return _qb_service
 
@@ -2718,7 +2921,7 @@ def run_auto_delete_watched_once(reason_tag: str = "auto_delete") -> Dict[str, A
                 service.jellyfin_client.reload_config()
                 return bool(service.jellyfin_client.delete_item(jellyfin_id))
             except Exception as exc:
-                logger.error("Auto-delete: 删除 Jellyfin 条目 %s 失败: %s", safe_exception_label(str(jellyfin_id)), safe_exception_label(exc))
+                logger.error("Auto-delete: 删除 Jellyfin 条目 %s 失败: %s", display_value_for_log(jellyfin_id), safe_exception_label(exc))
                 return False
 
         summary = lifecycle_manager.run_auto_delete_watched(
@@ -2737,27 +2940,37 @@ def run_auto_delete_watched_once(reason_tag: str = "auto_delete") -> Dict[str, A
         logger.error("Auto-delete (%s) 执行失败: %s", reason_tag, safe_exception_label(exc))
         return {"reason_tag": reason_tag, "error": safe_exception_label(exc)}
 
+AUTO_DELETE_WATCHED_CHECKPOINT_KEY = "auto_delete_watched_last_run_date"
+
+
+def should_run_auto_delete_watched_daily(now: datetime, run_hour: int, last_run_date: Any) -> bool:
+    """对齐 KI-038：当天过了运行小时且尚未打卡即触发，防止容器重启漏跑一整天。"""
+    return now.hour >= int(run_hour) and str(last_run_date or "") != now.strftime("%Y-%m-%d")
+
+
 def auto_delete_watched_daily_task():
-    """每天在 auto_delete_run_hour 执行一次已看片自动删除。
-    每小时唤醒检查，命中运行小时且当日未执行则触发。"""
-    last_run_date = None
+    """每天在 auto_delete_run_hour 及之后执行一次已看片自动删除。
+    每小时唤醒检查，持久化当日 checkpoint 避免重启漏跑或重复跑。"""
     while not stop_event.is_set():
         try:
             enabled = get_bool_config("jellyfin_auto_delete_enabled", False)
             mode = str(db.get_config("auto_delete_mode") or "both").strip().lower()
             run_hour = int(db.get_config("auto_delete_run_hour") or 3)
+            last_run_date = str(db.get_config(AUTO_DELETE_WATCHED_CHECKPOINT_KEY) or "")
 
-            today = datetime.now().strftime("%Y-%m-%d")
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
             due = (
                 enabled
                 and mode in ("daily", "both")
-                and last_run_date != today
-                and datetime.now().hour == run_hour
+                and should_run_auto_delete_watched_daily(now, run_hour, last_run_date)
             )
             if due:
                 logger.info("Auto-delete daily task triggered (hour=%s)", run_hour)
-                run_auto_delete_watched_once(reason_tag="daily_retention")
-                last_run_date = today
+                summary = run_auto_delete_watched_once(reason_tag="daily_retention")
+                if not (isinstance(summary, dict) and summary.get("error")):
+                    db.set_config(AUTO_DELETE_WATCHED_CHECKPOINT_KEY, today)
+                    last_run_date = today
                 task_registry.mark_success(
                     "auto_delete_watched_daily",
                     summary={"reason_tag": "daily_retention", "date": today},
@@ -2767,7 +2980,7 @@ def auto_delete_watched_daily_task():
                 # last_heartbeat_at 会永远停在启动时刻，看起来像卡死。
                 task_registry.mark_heartbeat(
                     "auto_delete_watched_daily",
-                    summary={"enabled": enabled, "mode": mode, "run_hour": run_hour, "last_run_date": last_run_date},
+                    summary={"enabled": enabled, "mode": mode, "run_hour": run_hour, "last_run_date": last_run_date or None},
                 )
         except Exception as exc:
             logger.error("Auto-delete daily loop error: %s", safe_exception_label(exc))
@@ -2786,7 +2999,7 @@ def pending_download_refresh_loop():
 def amane_heal_loop():
     """入库自愈巡检：把「下载已完成、却迟迟没被整理入库」的影片自动补号 + 刮削 + 整理。
 
-    绕开 amane refresh 失败（见 docs/AMANE_INGEST_HEAL.md）。**默认关闭**
+    绕开 amane refresh 失败（见 项目内部文档）。**默认关闭**
     （AMANE_HEAL_ENABLED=false）——这是会自动写 amane 的操作，开关交给运维。
     每轮限量、串行处理；amane 不可用时只记日志，不中断循环。
     """
@@ -2811,6 +3024,7 @@ def amane_heal_loop():
             )
         except Exception as e:
             logger.error("amane heal loop failed: %s", safe_exception_label(e))
+            task_registry.mark_error("amane_heal_loop", e)
         stop_event.wait(interval)
 
 
@@ -2907,15 +3121,24 @@ def qb_quiet_hours_loop():
                     report.get("paused"),
                     ",".join(report.get("actions") or []) or "-",
                 )
-            if report.get("errors"):
-                # qB 暂时不可达是常态（重启/发布窗口），降级成 warning 别刷 error
-                logger.warning("quiet hours qB side errors: %s", ",".join(report["errors"]))
-            task_registry.mark_success(
-                "qb_quiet_hours_loop",
-                summary={"active": report.get("active"), "paused": report.get("paused")},
-            )
+            report_errors = list(report.get("errors") or [])
+            if report_errors or report.get("ok") is False:
+                err_label = ",".join(report_errors) or str(report.get("error") or "quiet_hours_error")
+                # qB 暂时不可达是常态（重启/发布窗口），日志降级成 warning，但 task_registry 如实记错误
+                logger.warning("quiet hours qB side errors: %s", err_label)
+                task_registry.mark_error(
+                    "qb_quiet_hours_loop",
+                    RuntimeError(err_label),
+                    summary={"active": report.get("active"), "paused": report.get("paused")},
+                )
+            else:
+                task_registry.mark_success(
+                    "qb_quiet_hours_loop",
+                    summary={"active": report.get("active"), "paused": report.get("paused")},
+                )
         except Exception as e:
             logger.error("quiet hours tick failed: %s", safe_exception_label(e))
+            task_registry.mark_error("qb_quiet_hours_loop", e)
         stop_event.wait(interval)
 
 
@@ -2941,6 +3164,7 @@ def junk_sweep_loop():
     rounds = 0
     while not stop_event.is_set():
         torrent_report: Dict[str, Any] = {}
+        torrent_error: Optional[Exception] = None
         try:
             # qB 侧补扫：小种子几秒下完，groom 的过滤永远轮不到它 —— 纯广告种子在这里删干净
             download_service = get_download_service()
@@ -2949,6 +3173,7 @@ def junk_sweep_loop():
                 filter_torrent_files=filter_jav_torrent_files
             )
         except Exception as e:
+            torrent_error = e
             logger.error("junk torrent sweep failed: %s", safe_exception_label(e))
 
         if rounds % index_every == 0:
@@ -2968,17 +3193,19 @@ def junk_sweep_loop():
                         torrent_report.get("deleted"),
                         report.get("min_size_mb"),
                     )
-                task_registry.mark_success(
-                    "junk_sweep_loop",
-                    summary={
-                        "matched": matched,
-                        "deleted": deleted,
-                        "dry_run": dry_run,
-                        "torrents_deleted": int(torrent_report.get("deleted") or 0),
-                    },
-                )
+                sweep_summary = {
+                    "matched": matched,
+                    "deleted": deleted,
+                    "dry_run": dry_run,
+                    "torrents_deleted": int(torrent_report.get("deleted") or 0),
+                }
+                if torrent_error is not None:
+                    task_registry.mark_error("junk_sweep_loop", torrent_error, summary=sweep_summary)
+                else:
+                    task_registry.mark_success("junk_sweep_loop", summary=sweep_summary)
             except Exception as e:
                 logger.error("junk sweep loop failed: %s", safe_exception_label(e))
+                task_registry.mark_error("junk_sweep_loop", e)
 
             # 队列对账复用这一档（默认 6 小时），不另起循环、不新增频率配置。
             # 只改 download_queue 状态，qB 删种是独立的运维动作。
@@ -2996,10 +3223,18 @@ def junk_sweep_loop():
                     )
             except Exception as e:
                 logger.error("download queue reconcile failed: %s", safe_exception_label(e))
-        elif torrent_report.get("deleted"):
-            logger.warning(
-                "junk torrents deleted: %s", torrent_report.get("deleted")
-            )
+        else:
+            if torrent_report.get("deleted"):
+                logger.warning(
+                    "junk torrents deleted: %s", torrent_report.get("deleted")
+                )
+            if torrent_error is not None:
+                task_registry.mark_error("junk_sweep_loop", torrent_error)
+            else:
+                task_registry.mark_heartbeat(
+                    "junk_sweep_loop",
+                    summary={"torrents_deleted": int(torrent_report.get("deleted") or 0)},
+                )
         rounds += 1
         stop_event.wait(tick)
 
@@ -3059,15 +3294,40 @@ def homepage_refresh_task():
         stop_event.wait(config.HOMEPAGE_REFRESH_INTERVAL)
 
 
+TRANSLATION_SNAPSHOT_IDLE_MAX_AGE_SECONDS = 24 * 3600
+
+
 def translation_progress_snapshot_loop():
     """
     定期统计翻译进度（全量去重统计要扫 1.4M 行、20~30 秒），写进 config 供页面读取。
 
     只读数据库，没有外部副作用，所以不受 BUS_TERMINAL_DISABLE_STARTUP_TASKS 限制。
+    当 TRANSLATION_BACKFILL_ENABLED 关闭且已有 24 小时内的快照时跳过全表扫描，只打心跳。
     """
     interval = config.TRANSLATION_PROGRESS_SNAPSHOT_SECONDS
     while not stop_event.is_set():
         try:
+            if not config.TRANSLATION_BACKFILL_ENABLED:
+                existing = db.get_config(TRANSLATION_PROGRESS_SNAPSHOT_KEY)
+                if isinstance(existing, str):
+                    try:
+                        existing = json.loads(existing)
+                    except Exception:
+                        existing = None
+                if isinstance(existing, dict) and existing.get("computed_at"):
+                    age = time.time() - float(existing.get("computed_at") or 0)
+                    if 0 <= age < TRANSLATION_SNAPSHOT_IDLE_MAX_AGE_SECONDS:
+                        task_registry.mark_heartbeat(
+                            "translation_progress_snapshot_loop",
+                            summary={
+                                "skipped": "backfill_disabled",
+                                "translated_total": existing.get("translated_total"),
+                                "pending_total": existing.get("pending_total"),
+                            },
+                        )
+                        stop_event.wait(interval)
+                        continue
+
             progress = db.get_translation_progress()
             db.set_config(
                 TRANSLATION_PROGRESS_SNAPSHOT_KEY,
@@ -3166,6 +3426,8 @@ class DownloadRequest(BaseModel):
 class MagnetDownloadRequest(BaseModel):
     # Magnet download request.
     magnet_url: str = Field(..., min_length=1, max_length=8192)
+    movie_id: Optional[str] = Field(None, max_length=128)
+    title: Optional[str] = Field(None, max_length=500)
     save_path: Optional[str] = Field(None, max_length=512)
     category: Optional[str] = Field(None, max_length=64)
 
@@ -3266,12 +3528,28 @@ class SystemConfig(BaseModel):
     # 内网服务(amane/Jellyfin/qB)是否跟随系统代理环境变量。生产保持 false，
     # 只有开发机确实被代理挡住时才打开。外网抓取走 system_proxy，与此无关。
     internal_proxy_enabled: bool = config.INTERNAL_PROXY_ENABLED
+    # 系统 DNS 解析失败时自动切到备用 DNS；服务器列表在设置页 06 可改。
+    dns_fallback_enabled: bool = True
+    dns_servers: Optional[str] = None
+    # qB API 单次请求超时（秒）。生产 26MB 全量同步约 6~8s，默认 20s。
+    qb_api_timeout_seconds: float = config.QB_API_TIMEOUT_SECONDS
     automation_mode: str = Field("suggest", pattern="^(off|suggest|auto_approve_low_risk)$")
     auto_follow_enabled: bool = False
     auto_subscribe_enabled: bool = False
     auto_download_enabled: bool = False
     auto_cleanup_enabled: bool = False
     auto_download_daily_limit: int = 3
+
+    # 热门自动下载策略：运营在设置页可调，下游按 DB 实时值生效（不缓存成实例属性）。
+    # 不声明会被 Pydantic 2 的 extra=ignore 静默丢弃，POST 永远存不进去。
+    jable_hot_periods: Optional[List[str]] = None
+    jable_hot_items_per_period: Optional[int] = None
+    jable_hot_pending_limit: Optional[int] = None
+    jable_hot_fill_second_page: Optional[bool] = None
+    preferred_resolution: Optional[str] = None
+    # Ollama 翻译批量大小：scraper._ollama_batch_size 已按此键读取。
+    ollama_batch_size: Optional[int] = None
+
     delivery_folder: Optional[str] = config.DELIVERY_FOLDER
 
     # Jellyfin cleanup config.
@@ -3311,6 +3589,15 @@ class AutomationCandidateDecisionRequest(BaseModel):
     actor: Optional[str] = Field("user", max_length=64)
 
 
+class CleanupExecuteRequest(BaseModel):
+    """清理候选一键删除请求体。ids 与 status 二选一；confirm/reason 走 Jellyfin 删除四重护栏。"""
+    ids: Optional[List[str]] = Field(None, max_length=200)
+    status: Optional[str] = Field(None, pattern="^(candidate|approved)$")
+    confirm: Optional[str] = Field(None, max_length=128)
+    reason: Optional[str] = Field(None, max_length=500)
+    actor: Optional[str] = Field("user", max_length=64)
+
+
 class AutomationSettingsRequest(BaseModel):
     automation_mode: Optional[str] = Field(None, pattern="^(off|suggest|auto_approve_low_risk)$")
     auto_follow_enabled: Optional[bool] = None
@@ -3340,6 +3627,8 @@ def get_system_config_service() -> SystemConfigService:
 def get_system_config_payload() -> Dict[str, Any]:
     payload = get_system_config_service().payload()
     payload.update(get_automation_service().get_settings())
+    # 只读运行时状态：Pydantic 的 SystemConfig 没声明该字段，前端整体回传时会被忽略，不会写库。
+    payload["dns_fallback_status"] = dns_fallback.status()
     return payload
 
 
@@ -3565,6 +3854,19 @@ async def get_task_status():
             "available": False,
             "error_type": safe_exception_label(exc),
         }
+    return {"success": True, "data": data}
+
+
+@app.get("/api/system/schedule-overview")
+async def get_schedule_overview():
+    """一天中的定时任务总览：设置页「任务时间轴」的唯一数据源。
+
+    数值向 `scrape_schedule` / `config.py` 要，启用状态读真实配置键，
+    上次执行时间取 `task_registry` 的运行时快照 —— 页面不自己维护一份清单。
+    """
+    snapshot = task_registry.snapshot().get("tasks") or []
+    registry = {str(item.get("name")): item for item in snapshot if item.get("name")}
+    data = await run_in_threadpool(schedule_overview.build_overview, db, registry=registry)
     return {"success": True, "data": data}
 
 
@@ -4486,6 +4788,40 @@ def get_bi_snapshot_service() -> BISnapshotService:
     return _bi_snapshot_service
 
 
+BI_SNAPSHOT_MAX_FRESH_SECONDS = 48 * 3600
+
+
+def _evaluate_bi_snapshot_stale(
+    data: Dict[str, Any],
+    *,
+    bi_enabled: bool,
+    now: Optional[datetime] = None,
+) -> bool:
+    """判断 BI 快照是否陈旧：后台未启用、原标记已 stale、或快照超过 48h 均如实标 True。"""
+    if not isinstance(data, dict):
+        return True
+    if data.get("stale") is True:
+        return True
+    if not bi_enabled:
+        return True
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    refreshed_at = str(meta.get("refreshed_at") or "").strip()
+    if not refreshed_at:
+        return True
+    try:
+        from insight_stats_service import DISPLAY_TZ
+
+        parsed = datetime.strptime(refreshed_at[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=DISPLAY_TZ)
+        current = now or datetime.now(DISPLAY_TZ)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=DISPLAY_TZ)
+        if (current - parsed).total_seconds() > BI_SNAPSHOT_MAX_FRESH_SECONDS:
+            return True
+    except Exception:
+        return True
+    return False
+
+
 @app.get("/api/bi/overview")
 async def get_bi_overview(refresh: bool = Query(False, description="强制现算并更新快照")):
     """BI 看板数据。**默认只读快照**（秒开，不触发任何重算）；
@@ -4495,6 +4831,9 @@ async def get_bi_overview(refresh: bool = Query(False, description="强制现算
         data = await run_in_threadpool(service.refresh, reason="manual")
     else:
         data = await run_in_threadpool(service.get_payload, allow_refresh=False)
+        bi_enabled = as_bool(db.get_config("bi_dashboard_enabled"), False)
+        if isinstance(data, dict) and _evaluate_bi_snapshot_stale(data, bi_enabled=bi_enabled):
+            data = {**data, "stale": True}
     return {"success": True, "data": data}
 
 
@@ -5043,23 +5382,26 @@ async def download_magnet(payload: MagnetDownloadRequest):
     if payload.category and not category:
         return {"success": False, "message": "invalid_qb_category"}
 
+    movie_id = str(payload.movie_id or "").strip() or None
+    title = str(payload.title or "").strip() or "Manual magnet download"
+
     permission = await run_in_threadpool(
         evaluate_download_permission,
-        None,
+        movie_id,
         magnet,
-        "Manual magnet download",
+        title,
         "manual_magnet",
         automated=False,
     )
     if not permission["allowed"]:
         return {"success": False, "message": "download_blocked", "reasons": permission["reasons"]}
 
-    task_movie_id = f"MAGNET-{hashlib.sha256(magnet.encode('utf-8')).hexdigest()[:16].upper()}"
+    task_movie_id = movie_id or f"MAGNET-{hashlib.sha256(magnet.encode('utf-8')).hexdigest()[:16].upper()}"
     queue_result = await run_in_threadpool(
         queue_download_if_absent,
         magnet,
         task_movie_id,
-        "Manual magnet download",
+        title,
         "manual_magnet",
         save_path,
         category,
@@ -5067,6 +5409,7 @@ async def download_magnet(payload: MagnetDownloadRequest):
     return {
         "success": True,
         "task_id": queue_result["task_id"],
+        "movie_id": task_movie_id,
         "queued": queue_result["queued"],
         "duplicate": queue_result["duplicate"],
         "status": queue_result["status"],
@@ -5249,6 +5592,131 @@ async def reject_cleanup_candidate(
     decision: AutomationCandidateDecisionRequest = Body(...),
 ):
     return await run_in_threadpool(decide_cleanup_candidate, candidate_id, "rejected", decision)
+
+
+def execute_cleanup_candidates_sync(payload: CleanupExecuteRequest) -> Dict[str, Any]:
+    """清理候选批量物理删除（同步）：四重护栏 + 二次非收藏校验 + 逐条安全删除闭环。"""
+    raw_ids = [normalize_task_id(value) for value in (payload.ids or [])]
+    candidate_ids = [value for value in raw_ids if value]
+    status_filter = str(payload.status or "").strip()
+    has_ids = bool(payload.ids)
+
+    if not has_ids and not status_filter:
+        return {"success": False, "message": "cleanup_execute_ids_or_status_required"}
+    if has_ids and status_filter:
+        return {"success": False, "message": "cleanup_execute_ids_and_status_conflict"}
+
+    # 按状态批量时先取该状态下的候选 id（上限由四重护栏的单批上限控制）
+    if status_filter:
+        pool = db.get_cleanup_candidates(status_filter, limit=JELLYFIN_DELETE_MAX_ITEMS + 1, offset=0)
+        candidate_ids = [str(row.get("id") or "").strip() for row in pool]
+        candidate_ids = [value for value in candidate_ids if value]
+
+    rows = db.get_cleanup_candidates_by_ids(candidate_ids)
+
+    # 二次校验：仅 candidate/approved 且非收藏可删；其余跳过并计入统计
+    executable = []
+    skipped = []
+    for row in rows:
+        candidate_id = str(row.get("id") or "")
+        current_status = str(row.get("status") or "")
+        if current_status not in ("candidate", "approved"):
+            skipped.append({"id": candidate_id, "reason": "cleanup_candidate_state_conflict", "status": current_status})
+            continue
+        if bool(row.get("is_favorite")):
+            skipped.append({"id": candidate_id, "reason": "cleanup_candidate_is_favorite"})
+            continue
+        if not row.get("jellyfin_id"):
+            skipped.append({"id": candidate_id, "reason": "cleanup_candidate_missing_jellyfin_id"})
+            continue
+        executable.append(row)
+
+    # 四重护栏：开关 + 确认码 + 单批上限 + 理由（复用 Jellyfin 删除 guard）
+    guard_payload = {
+        "confirm": payload.confirm,
+        "reason": payload.reason,
+    }
+    guard = validate_jellyfin_delete_request(guard_payload, len(executable))
+    if not guard.get("success"):
+        return guard
+
+    actor = str(payload.actor or "user").strip()[:64] or "user"
+    reason = str(guard.get("reason") or "").strip()
+
+    session_base = get_qb_session()
+    session = session_base[0] if session_base else None
+    base_url = session_base[1] if session_base else None
+
+    def _delete_jellyfin_item(jellyfin_id):
+        try:
+            service = get_jellyfin_service()
+            service.jellyfin_client.reload_config()
+            return bool(service.jellyfin_client.delete_item(jellyfin_id))
+        except Exception as exc:
+            logger.error(
+                "Cleanup-execute: 删除 Jellyfin 条目 %s 失败: %s",
+                display_value_for_log(jellyfin_id), safe_exception_label(exc),
+            )
+            return False
+
+    summary = {
+        "requested": len(candidate_ids),
+        "executed": 0,
+        "deleted_jellyfin": 0,
+        "deleted_files": 0,
+        "deleted_torrents": 0,
+        "failed": 0,
+        "skipped": skipped,
+        "items": [],
+    }
+    deleted_ids = []
+    for row in executable:
+        candidate_id = str(row.get("id") or "")
+        result = lifecycle_manager.lifecycle_manager.execute_cleanup_target(
+            session,
+            base_url,
+            _delete_jellyfin_item,
+            movie_id=str(row.get("movie_id") or "").strip(),
+            jellyfin_id=str(row.get("jellyfin_id") or "").strip(),
+            file_path=str(row.get("file_path") or ""),
+            title=str(row.get("title") or ""),
+            reason_tag=reason,
+            actor=actor,
+        )
+        summary["executed"] += 1
+        if result.get("jellyfin") == "deleted":
+            summary["deleted_jellyfin"] += 1
+            deleted_ids.append(candidate_id)
+        if result.get("file") == "deleted":
+            summary["deleted_files"] += 1
+        if result.get("torrent") == "deleted":
+            summary["deleted_torrents"] += 1
+        if result.get("failed"):
+            summary["failed"] += 1
+        result["candidate_id"] = candidate_id
+        summary["items"].append(cleanup_candidate_view(result))
+
+    # 删除成功的候选置 deleted，防每小时扫描复活；decide 不允许直接置 deleted，需用专用方法
+    if deleted_ids:
+        try:
+            db.mark_cleanup_candidates_deleted(deleted_ids, actor, reason)
+        except Exception as exc:
+            logger.error("Cleanup-execute: 标记候选为 deleted 失败: %s", safe_exception_label(exc))
+
+    summary["marked_deleted"] = len(deleted_ids)
+    logger.warning(
+        "Cleanup-execute authorized: requested=%s executed=%s deleted_jellyfin=%s failed=%s reason=%s",
+        summary["requested"], summary["executed"], summary["deleted_jellyfin"], summary["failed"],
+        redact_log_message(reason),
+    )
+    return {"success": True, "data": summary}
+
+
+@app.post("/api/cleanup/candidates/execute")
+async def execute_cleanup_candidates(
+    payload: CleanupExecuteRequest = Body(...),
+):
+    return await run_in_threadpool(execute_cleanup_candidates_sync, payload)
 
 
 @app.get("/api/automation/candidates")

@@ -55,6 +55,7 @@ function MovieCard({ movie, eagerImage = false, showPlayButton = false }) {
     const [imageRetryCount, setImageRetryCount] = useState(0);
     const imageRetryTimerRef = useRef(null);
     const [playMenuOpen, setPlayMenuOpen] = useState(false);
+    const downloadingRef = useRef(false);
     const { openMovieDrawer } = useMovieDrawerDispatch();
     const longPressTimerRef = useRef(null);
     const longPressFiredRef = useRef(false);
@@ -146,6 +147,8 @@ function MovieCard({ movie, eagerImage = false, showPlayButton = false }) {
     const handleDownload = async (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (downloadingRef.current) return;
+        downloadingRef.current = true;
 
         try {
             let downloadUrl = movie.detail_url;
@@ -175,6 +178,8 @@ function MovieCard({ movie, eagerImage = false, showPlayButton = false }) {
         } catch (error) {
             logSafeError('Download error:', error);
             showToast(`下载失败: ${getApiErrorMessage(error, '未知错误')}`, 'error');
+        } finally {
+            downloadingRef.current = false;
         }
     };
 
@@ -204,8 +209,9 @@ function MovieCard({ movie, eagerImage = false, showPlayButton = false }) {
     const displayTitle = getPosterTitle(movie);
     const rawCoverUrl = movie.cover;
     const coverUrl = rawCoverUrl ? getProxyImageUrl(rawCoverUrl, { w: 360 }) : null;
-    // 封面加载失败时自动重试（换 URL 参数绕过失败请求），避免后端抖动后要手动刷新才出图
-    const coverSrc = coverUrl && imageRetryCount > 0 ? `${coverUrl}&_retry=${imageRetryCount}` : coverUrl;
+    // 封面加载失败时自动重试（按 URL 是否已有查询参数选择 ? 或 &，避免拼出非法路径 404）
+    const retrySeparator = coverUrl && coverUrl.includes('?') ? '&' : '?';
+    const coverSrc = coverUrl && imageRetryCount > 0 ? `${coverUrl}${retrySeparator}_retry=${imageRetryCount}` : coverUrl;
 
     const handleImageError = () => {
         if (imageRetryCount < 2) {

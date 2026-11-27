@@ -1,6 +1,6 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { getApiErrorMessage, getProxyImageUrl, getSelectedMagnetFromResponse, movieApi } from '../api';
+import { getApiErrorMessage, getProxyImageUrl, getSelectedMagnetFromResponse, logSafeError, movieApi } from '../api';
 import { useToast } from '../components/Toast';
 import ContentContainer from '../components/ContentContainer';
 import MovieInfiniteList from '../components/MovieInfiniteList';
@@ -10,10 +10,23 @@ import '../components/MovieCard.css';
 
 function SearchPage() {
     const [searchParams] = useSearchParams();
+    const { showToast } = useToast();
     const query = (searchParams.get('q') || '').trim();
+    // 记录首次切换到外网补充时的页号，保证外网页码独立从 1 起算，不随本地页号跳页
+    const externalStartPageRef = useRef(null);
+    const externalWarnedRef = useRef(false);
+
+    useEffect(() => {
+        externalStartPageRef.current = null;
+        externalWarnedRef.current = false;
+    }, [query]);
 
     // 取数回调：交给统一的 MovieInfiniteList 处理无限滚动 + 图片预加载 + 后台预取
     const fetchPage = useCallback(async (pageNum, limit) => {
+        if (pageNum === 1) {
+            externalStartPageRef.current = null;
+            externalWarnedRef.current = false;
+        }
         const localResponse = await movieApi.searchMovies(query, limit, (pageNum - 1) * limit);
         const localMovies = localResponse?.success && Array.isArray(localResponse.data)
             ? localResponse.data.map(movie => ({ ...movie, search_source: 'local' }))
@@ -27,14 +40,32 @@ function SearchPage() {
             };
         }
 
-        const externalResponse = await movieApi.searchExternalMovies(
-            query,
-            pageNum,
-            Math.max(1, limit - localMovies.length),
-        );
-        const externalMovies = externalResponse?.success && Array.isArray(externalResponse.data)
-            ? externalResponse.data.map(movie => ({ ...movie, search_source: 'external' }))
-            : [];
+        if (externalStartPageRef.current === null) {
+            externalStartPageRef.current = pageNum;
+        }
+        const externalPage = Math.max(1, pageNum - externalStartPageRef.current + 1);
+        let externalResponse = null;
+        let externalMovies = [];
+        try {
+            externalResponse = await movieApi.searchExternalMovies(
+                query,
+                externalPage,
+                Math.max(1, limit - localMovies.length),
+            );
+            if (externalResponse?.success && Array.isArray(externalResponse.data)) {
+                externalMovies = externalResponse.data.map(movie => ({ ...movie, search_source: 'external' }));
+            } else if (!externalWarnedRef.current) {
+                externalWarnedRef.current = true;
+                showToast('外网搜索暂不可用，已优先展示本地结果', 'warning');
+            }
+        } catch (err) {
+            logSafeError('External search fallback triggered:', err);
+            if (!externalWarnedRef.current) {
+                externalWarnedRef.current = true;
+                showToast('外网搜索超时或不可用，已保留本地结果', 'warning');
+            }
+        }
+
         const seen = new Set();
         const data = [...localMovies, ...externalMovies].filter(movie => {
             const key = String(movie.id || movie.detail_url || movie.title || '');
@@ -43,11 +74,11 @@ function SearchPage() {
             return true;
         }).slice(0, limit);
         return {
-            success: localResponse?.success || externalResponse?.success,
+            success: Boolean(localResponse?.success || externalResponse?.success),
             data,
             count: data.length,
         };
-    }, [query]);
+    }, [query, showToast]);
 
     const renderItem = useCallback((movie) => <SearchMovieCard movie={movie} />, []);
 
@@ -85,6 +116,7 @@ function SearchPage() {
 function SearchMovieCard({ movie }) {
     const { showToast } = useToast();
     const [imageFailed, setImageFailed] = useState(false);
+    const [downloading, setDownloading] = useState(false);
     const title = movie.title || movie.original_title || movie.id || '未知影片';
     const hasCover = Boolean(movie.cover) && !imageFailed;
     const hasDetail = Boolean(movie.detail_url);
@@ -100,12 +132,14 @@ function SearchMovieCard({ movie }) {
     const handleDownload = async (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (downloading) return;
 
         if (!hasDetail) {
             showToast('该搜索结果没有可下载详情链接', 'info');
             return;
         }
 
+        setDownloading(true);
         try {
             const response = await movieApi.downloadMovie({
                 movie_url: movie.detail_url,
@@ -126,6 +160,8 @@ function SearchMovieCard({ movie }) {
             }
         } catch (error) {
             showToast('下载失败: ' + getApiErrorMessage(error), 'error');
+        } finally {
+            setDownloading(false);
         }
     };
 

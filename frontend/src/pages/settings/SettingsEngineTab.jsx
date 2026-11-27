@@ -115,7 +115,7 @@ export default function SettingsEngineTab({
                     <div className="setting-control-group">
                         <div className="control-label-row">
                             <label className="control-label">最大做种时间限制</label>
-                            <span className="control-value-badge">{sysConfig.seeding_time_limit_min || 1440} 分钟</span>
+                            <span className="control-value-badge">{sysConfig.seeding_time_limit_min ?? 1440} 分钟</span>
                         </div>
                         <div className="slider-wrapper">
                             <input
@@ -123,7 +123,7 @@ export default function SettingsEngineTab({
                                 min={0}
                                 max={4320}
                                 step={30}
-                                value={sysConfig.seeding_time_limit_min || 1440}
+                                value={sysConfig.seeding_time_limit_min ?? 1440}
                                 onChange={(e) => handleSysChange('seeding_time_limit_min', Number(e.target.value))}
                                 className="settings-slider"
                             />
@@ -131,7 +131,7 @@ export default function SettingsEngineTab({
                     </div>
 
                     <div className="form-group">
-                        <label className="control-label">本地完成投放路径 (Delivery Folder)</label>
+                        <label className="control-label">本地完成投放路径</label>
                         <input
                             type="text"
                             className="settings-input"
@@ -141,19 +141,19 @@ export default function SettingsEngineTab({
                         />
                     </div>
 
+                    {/* 热榜策略已整体迁到「热榜下载」独立 tab：开关、周期、条数、
+                        触发时刻、闸门体检、战绩都集中在那，这里只留一句指路。 */}
                     <div className="toggle-control-row">
                         <div>
-                            <span className="toggle-label">Jable 热门影片自动抓取下载</span>
-                            <span className="toggle-help">开启后系统将自动分析流行榜单并推送热门种子</span>
+                            <span className="toggle-label">热榜下载</span>
+                            <span className="toggle-help">
+                                榜单周期、每榜条数、触发时刻、每日配额与投递闸门已独立成左侧「热榜下载」菜单，
+                                统一在那边配置与体检。
+                            </span>
                         </div>
-                        <label className="settings-switch">
-                            <input
-                                type="checkbox"
-                                checked={!!sysConfig.jable_hot_auto_download}
-                                onChange={(e) => handleSysChange('jable_hot_auto_download', e.target.checked)}
-                            />
-                            <span className="switch-slider"></span>
-                        </label>
+                        <span className="policy-chip active" style={{ cursor: 'default' }}>
+                            见「热榜下载」
+                        </span>
                     </div>
                 </div>
             </div>

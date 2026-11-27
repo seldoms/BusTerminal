@@ -24,13 +24,18 @@
 取值优先级: DB config `internal_proxy_enabled` > env BUS_TERMINAL_INTERNAL_PROXY_ENABLED > False。
 每次调用都重新求值，改开关不需要重启进程。
 """
+import threading
 from typing import Any, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 CONFIG_KEY = "internal_proxy_enabled"
+POOL_CONNECTIONS = 32
+POOL_MAXSIZE = 32
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
+_THREAD_LOCAL = threading.local()
 
 
 def _db_value() -> Optional[str]:
@@ -64,9 +69,19 @@ def apply_policy(session: requests.Session) -> requests.Session:
     return session
 
 
-_SHARED_SESSION = requests.Session()
+def _build_session() -> requests.Session:
+    """构造带较大连接池的内网 Session，避免默认 pool_maxsize=10 在并发时刷满告警。"""
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=POOL_CONNECTIONS, pool_maxsize=POOL_MAXSIZE)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 def internal_session() -> requests.Session:
-    """进程内共享的内网 session，每次都按当前开关刷新 trust_env。"""
-    return apply_policy(_SHARED_SESSION)
+    """线程局部的内网 session：消除多线程原地修改 trust_env 的竞态，并放大连接池。"""
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = _build_session()
+        _THREAD_LOCAL.session = session
+    return apply_policy(session)

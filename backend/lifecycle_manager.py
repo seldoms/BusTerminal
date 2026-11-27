@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import qb_api
 import media_policy
-from database import db, display_value_for_log, parse_int_value
+from database import db, display_value_for_log, get_managed_media_roots, parse_int_value
 import config
 import time
 from typing import Any, Dict, Optional
@@ -51,13 +51,41 @@ class LifecycleManager:
                 return None
 
     @classmethod
-    def _paths_match_for_qb_torrent(cls, managed_path: str, torrent_path: str) -> bool:
+    def _is_shared_root_path(cls, normalized_path: str) -> bool:
+        """判断规范化路径是否为共享根目录或托管根目录（禁止参与前缀匹配）。"""
+        parts = Path(normalized_path).parts
+        # 根盘符/挂载点或一级共享根目录（如 /, /hp, /downloads, /media, C:\downloads）
+        if len(parts) <= 2:
+            return True
+        for root in get_managed_media_roots():
+            root_norm = cls._normalize_path_for_match(str(root))
+            if not root_norm:
+                continue
+            root_parts = Path(root_norm).parts
+            if normalized_path == root_norm or (
+                len(parts) <= len(root_parts) and root_parts[:len(parts)] == parts
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _paths_match_for_qb_torrent(
+        cls,
+        managed_path: str,
+        torrent_path: str,
+        *,
+        allow_prefix: bool = True,
+    ) -> bool:
         left = cls._normalize_path_for_match(managed_path)
         right = cls._normalize_path_for_match(torrent_path)
         if not left or not right:
             return False
         if left == right:
             return True
+        if not allow_prefix:
+            return False
+        if cls._is_shared_root_path(left) or cls._is_shared_root_path(right):
+            return False
         left_parts = Path(left).parts
         right_parts = Path(right).parts
         if len(left_parts) <= len(right_parts):
@@ -236,6 +264,130 @@ class LifecycleManager:
         return match.group(1).lower() if match else None
 
     @staticmethod
+    def execute_cleanup_target(
+        session,
+        base_url: str,
+        delete_jellyfin_item_fn,
+        *,
+        movie_id: str,
+        jellyfin_id: str,
+        file_path: str = "",
+        symlink_path: str = "",
+        title: str = "",
+        reason_tag: str = "cleanup_candidate_execute",
+        event_type: str = "cleanup_candidate_deleted",
+        actor: str = "user",
+        audit: bool = True,
+    ) -> Dict:
+        """执行单条清理候选的安全删除闭环（与 run_auto_delete_watched 共用步骤）：
+        删 Jellyfin 条目 + 磁盘成品/符号链接 + 仅 tag=jav 的 qB 种子，保留 DB 记录防重下。
+
+        返回 item_result，含 failed 布尔与 jellyfin/file/torrent 各步骤结果。
+        """
+        item_result = {"movie_id": movie_id, "jellyfin_id": jellyfin_id, "title": title}
+        item_failed = False
+
+        # 1) 删 Jellyfin 媒体条目
+        try:
+            ok = bool(delete_jellyfin_item_fn(jellyfin_id))
+            if ok:
+                item_result["jellyfin"] = "deleted"
+            else:
+                item_failed = True
+                item_result["jellyfin"] = "failed"
+        except Exception as exc:
+            item_failed = True
+            item_result["jellyfin"] = f"error:{exception_type(exc)}"
+
+        # 2) 删本地磁盘文件 + 符号链接
+        try:
+            removed_file = LifecycleManager._safe_remove_managed_file(file_path, "cleanup_delete_video")
+            removed_link = False
+            if symlink_path and symlink_path != file_path:
+                removed_link = LifecycleManager._safe_remove_managed_file(symlink_path, "cleanup_delete_symlink")
+            if removed_file or removed_link:
+                item_result["file"] = "deleted"
+            else:
+                item_result["file"] = "not_found_or_unmanaged"
+        except Exception as exc:
+            item_result["file"] = f"error:{exception_type(exc)}"
+
+        # 3) 删 qBittorrent 种子（仅 tag=jav 兜底匹配，绝不碰 MoviePilot）
+        try:
+            torrent_deleted = False
+            magnet = db.get_magnet_for_movie(movie_id)
+            btih = LifecycleManager._parse_btih_from_magnet(magnet) if magnet else None
+            if btih and session:
+                qb_api.delete_torrents(session, base_url, [btih], delete_files=True)
+                torrent_deleted = True
+            elif session:
+                try:
+                    torrents = qb_api.get_torrents(session, base_url, tag="jav")
+                    match_hashes = []
+                    candidate_paths = [file_path, symlink_path]
+                    for t in torrents:
+                        content_path = str(t.get("content_path") or "").strip()
+                        save_path = str(t.get("save_path") or "").strip()
+                        torrent_path = content_path or save_path
+                        allow_prefix = bool(content_path)
+                        if not torrent_path or not any(
+                            candidate and LifecycleManager._paths_match_for_qb_torrent(
+                                candidate, torrent_path, allow_prefix=allow_prefix
+                            )
+                            for candidate in candidate_paths
+                        ):
+                            continue
+                        h = t.get("hash")
+                        if h:
+                            match_hashes.append(h)
+                    if match_hashes:
+                        qb_api.delete_torrents(session, base_url, match_hashes, delete_files=True)
+                        torrent_deleted = True
+                except Exception:
+                    pass
+            if torrent_deleted:
+                item_result["torrent"] = "deleted"
+            else:
+                item_result["torrent"] = "not_found"
+        except Exception as exc:
+            item_result["torrent"] = f"error:{exception_type(exc)}"
+
+        # 4) 保留 DB 记录 → 去重防止重复下载；记录生命周期 + 审计
+        if not item_failed and audit:
+            try:
+                db.record_lifecycle_event(
+                    movie_id=movie_id,
+                    event_type=event_type,
+                    title=title,
+                    jellyfin_status="deleted",
+                    cleanup_status="deleted",
+                    source=actor,
+                    reason=reason_tag,
+                    execution_result="success",
+                    payload=item_result,
+                )
+            except Exception:
+                pass
+            try:
+                db.record_automation_event(
+                    movie_id,
+                    event_type,
+                    actor=actor,
+                    reason=reason_tag,
+                    payload=item_result,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Cleanup-execute: failed to record automation audit for %s (reason=%s): %s",
+                    display_value_for_log(movie_id),
+                    reason_tag,
+                    exception_type(exc),
+                )
+
+        item_result["failed"] = item_failed
+        return item_result
+
+    @staticmethod
     def run_auto_delete_watched(
         session,
         base_url: str,
@@ -268,6 +420,7 @@ class LifecycleManager:
                 watch_count_max=watch_count_max,
                 retention_days=retention_days,
                 limit=batch_limit,
+                keep_favorite=keep_favorite,
             )
         except Exception as exc:
             logger.error("Auto-delete: 查询候选失败: %s", exception_type(exc))
@@ -339,15 +492,21 @@ class LifecycleManager:
                     qb_api.delete_torrents(session, base_url, [btih], delete_files=True)
                     torrent_deleted = True
                 elif session:
-                    # 兜底：仅按规范化绝对路径精确/层级匹配 qB 种子，避免子串误删
+                    # 兜底：仅查询 tag="jav" 的种子并按规范化路径安全匹配，绝不误伤非 jav（如 MoviePilot）种子
                     try:
-                        torrents = qb_api.get_torrents(session, base_url)
+                        torrents = qb_api.get_torrents(session, base_url, tag="jav")
                         match_hashes = []
                         candidate_paths = [file_path, symlink_path]
                         for t in torrents:
-                            torrent_path = str(t.get("content_path") or t.get("save_path") or "")
+                            content_path = str(t.get("content_path") or "").strip()
+                            save_path = str(t.get("save_path") or "").strip()
+                            torrent_path = content_path or save_path
+                            # content_path 为空退化到 save_path 时只允许精确匹配，防止误删同卷其他种子
+                            allow_prefix = bool(content_path)
                             if not torrent_path or not any(
-                                candidate and LifecycleManager._paths_match_for_qb_torrent(candidate, torrent_path)
+                                candidate and LifecycleManager._paths_match_for_qb_torrent(
+                                    candidate, torrent_path, allow_prefix=allow_prefix
+                                )
                                 for candidate in candidate_paths
                             ):
                                 continue
@@ -367,7 +526,23 @@ class LifecycleManager:
             except Exception as exc:
                 item_result["torrent"] = f"error:{exception_type(exc)}"
 
-            # 4) 保留 DB 记录（movies/local_files/download_queue 均不删）→ 去重防止重复下载
+            # 4) 保留 DB 记录（movies/local_files/download_queue 均不删）→ 去重防止重复下载；
+            #    同时在 movie_lifecycle 记 cleanup_status='deleted'，避免次日重复捞出同一批条目。
+            if not item_failed:
+                try:
+                    db.record_lifecycle_event(
+                        movie_id=movie_id,
+                        event_type="auto_delete_watched",
+                        title=title,
+                        jellyfin_status="deleted",
+                        cleanup_status="deleted",
+                        source="lifecycle_manager",
+                        reason=reason_tag,
+                        execution_result="success",
+                        payload=item_result,
+                    )
+                except Exception:
+                    pass
             # 5) 审计
             try:
                 db.record_automation_event(
