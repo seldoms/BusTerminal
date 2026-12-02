@@ -52,6 +52,12 @@ class DownloadService:
         delivery_path_probe: Optional[Callable[[str], bool]] = None,
         # 静默窗口查询（qb_quiet_hours.is_active_now）。None = 不启用，保持老行为。
         is_quiet_now: Optional[Callable[[], bool]] = None,
+        # 磁盘熔断闸门（落库状态）。None = 不启用，保持老行为。
+        is_disk_guard_active: Optional[Callable[[], bool]] = None,
+        # 实时磁盘余量（字节）。提交前现读现判，堵住 60s 熔断检查的滞后窗口：
+        # 水位线到顶就停止往 qB 加种，任务原样留在 pending 暂存清单。
+        # None = 不启用，保持老行为。
+        get_free_space_bytes: Optional[Callable[[], Optional[float]]] = None,
     ):
         self.db = db
         self.qb_api = qb_api
@@ -79,6 +85,8 @@ class DownloadService:
         self.invalidate_qb_session = invalidate_qb_session
         self.delivery_path_probe = delivery_path_probe
         self.is_quiet_now = is_quiet_now
+        self.is_disk_guard_active = is_disk_guard_active
+        self.get_free_space_bytes = get_free_space_bytes
         # 投递后回查落位的上限：同设备（storage 内两个目录）relocate 是 rename，
         # 秒级完成；留足余量给跨设备/大目录的极端情况。
         self.delivery_verify_timeout_seconds = 60.0
@@ -110,6 +118,49 @@ class DownloadService:
             if logger is not None:
                 logger.warning("Quiet hours gate failed: %s", label(exc))
             return False
+
+    def _disk_guard_active(self) -> bool:
+        """磁盘熔断是否生效。闸门自身异常时放行，与静默期/屏蔽词闸门同一口径。"""
+        probe = getattr(self, "is_disk_guard_active", None)
+        if not probe:
+            return False
+        try:
+            return bool(probe())
+        except Exception as exc:
+            label = getattr(self, "safe_exception_label", None) or (lambda e: type(e).__name__)
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.warning("Disk guard gate failed: %s", label(exc))
+            return False
+
+    def _has_disk_headroom(self) -> bool:
+        """提交前实时读盘：水位线到顶就停止加种，任务留在 pending 暂存清单。
+
+        qB 的 preallocate_all=True 会在加种瞬间按完整体积占位，而熔断标志
+        每 60 秒才更新一次 —— 这个窗口里可以连发多个种把空间打穿。
+        这里现读现判，并预留单种最大占位，避免大种越过水位线。
+        读不到 / 探针异常时放行（与既有闸门同一口径，不误停）。
+        """
+        probe = getattr(self, "get_free_space_bytes", None)
+        if not probe:
+            return True
+        try:
+            free = probe()
+            if free is None:
+                return True
+            threshold = self.get_disk_threshold_bytes()
+            # 预留：覆盖实测单种上限（45.77GB），取 50GB；可由 config 覆盖
+            reserve_gb = self.safe_number(
+                self.db.get_config("disk_prealloc_reserve_gb"), 50
+            )
+            reserve = max(reserve_gb, 0) * (1024 ** 3)
+            return float(free) >= threshold + reserve
+        except Exception as exc:
+            label = getattr(self, "safe_exception_label", None) or (lambda e: type(e).__name__)
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.warning("Disk headroom check failed: %s", label(exc))
+            return True
 
     def _notify_download_completed(self, movie_id: Optional[str], torrent: Dict) -> bool:
         """下载完成钩子：交给 amane 侧入库（方案 C 下 BusTerminal 不碰文件）。
@@ -413,6 +464,10 @@ class DownloadService:
         if self._quiet_active():
             denied.append("qb_quiet_hours")
 
+        # 磁盘熔断：空间不足期间本项目一律不开新下载（落库状态，重启不丢）
+        if self._disk_guard_active():
+            denied.append("disk_space_exhausted")
+
         # 全链路屏蔽词闸门：放在最前面，纯内存判断，命中就直接拒，
         # 不去打 amane / qB / 库。手动下载、订阅、发现流、自动化都走这一个闸门。
         blocked = self._check_block_keyword(movie_id, title, source_url)
@@ -479,7 +534,7 @@ class DownloadService:
         if blocked.get("blocked"):
             payload["blocked_keyword"] = blocked.get("keyword")
         # 静默期被挡是策略预期、不是异常，不往生命周期事件表里灌「拒绝下载」
-        if movie_id and not allowed and "qb_quiet_hours" not in denied:
+        if movie_id and not allowed and not {"qb_quiet_hours", "disk_space_exhausted"} & set(denied):
             self.db.record_lifecycle_event(
                 movie_id,
                 "download_permission_denied",
@@ -1090,11 +1145,21 @@ class DownloadService:
                 if self.stop_event.wait(self.config.DOWNLOAD_DISPATCHER_INTERVAL):
                     break
                 continue
+            # 磁盘熔断：pending 原样留着，等空间恢复后第一轮自动继续
+            if self._disk_guard_active():
+                self.task_registry.mark_success(
+                    "download_dispatcher_task",
+                    summary={"disk_guard_active": True, "pending_count": 0, "qb_connected": False},
+                )
+                if self.stop_event.wait(self.config.DOWNLOAD_DISPATCHER_INTERVAL):
+                    break
+                continue
             pending_count = 0
             submitted_count = 0
             failed_count = 0
             skipped_count = 0
             deferred_count = 0
+            headroom_blocked = False
             qb_connected = False
             try:
                 pending = self.db.get_pending_downloads(limit=5)
@@ -1121,6 +1186,19 @@ class DownloadService:
 
                         for task in pending:
                             if self.stop_event.is_set():
+                                break
+
+                            # 实时水位线闸门：qB 加种瞬间 preallocate 占位，
+                            # 60s 一次的熔断标志跟不上 —— 每个种提交前现读现判。
+                            # 到顶就停本轮，任务保持 pending 留在暂存清单，
+                            # 不 defer 不丢弃，空间恢复后下一轮自动拾起。
+                            if not self._has_disk_headroom():
+                                headroom_blocked = True
+                                self.logger.warning(
+                                    "Dispatcher: disk watermark reached (free < threshold + reserve); "
+                                    "keeping %s task(s) pending",
+                                    len(pending),
+                                )
                                 break
 
                             try:
@@ -1200,6 +1278,7 @@ class DownloadService:
                         "failed_count": failed_count,
                         "skipped_count": skipped_count,
                         "deferred_count": deferred_count,
+                        "headroom_blocked": headroom_blocked,
                         "qb_connected": qb_connected,
                     },
                 )

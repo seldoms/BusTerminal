@@ -128,7 +128,7 @@ function CleanupPage() {
         });
     };
 
-    const submitDelete = async () => {
+    const submitDelete = () => {
         const payload = deleteConfirm;
         if (!payload) return;
         if (payload.word.trim() !== DELETE_CONFIRM_WORD) {
@@ -139,34 +139,36 @@ function CleanupPage() {
             showToast('请填写删除理由（至少 4 个字）', 'warning');
             return;
         }
-        setSaving(true);
-        try {
-            const requestBody = {
-                confirm: 'DELETE_JELLYFIN_ITEMS',
-                reason: payload.reason.trim(),
-                actor: 'user',
-            };
-            if (payload.status) requestBody.status = payload.status;
-            else requestBody.ids = payload.ids;
-            const response = await movieApi.executeCleanupCandidates(requestBody);
-            if (!response?.success) {
-                showToast(getApiErrorMessage(response, '删除执行失败'), 'error');
-                return;
-            }
-            const data = response.data || {};
-            showToast(
-                `已处理 ${data.executed || 0} 条，成功删除 ${data.deleted_jellyfin || 0} 条，跳过 ${(data.skipped || []).length} 条`,
-                'success',
-            );
-            setDeleteConfirm(null);
-            setSelectedIds([]);
-            await loadCandidates();
-        } catch (deleteError) {
-            logSafeError('Cleanup execute failed:', deleteError);
-            showToast(getApiErrorMessage(deleteError, '删除执行失败'), 'error');
-        } finally {
-            setSaving(false);
-        }
+        const requestBody = {
+            confirm: 'DELETE_JELLYFIN_ITEMS',
+            reason: payload.reason.trim(),
+            actor: 'user',
+        };
+        if (payload.status) requestBody.status = payload.status;
+        else requestBody.ids = payload.ids;
+
+        // 异步发起：即刻关闭弹窗并提示已受理，后台执行完成后再弹结果气泡
+        setDeleteConfirm(null);
+        setSelectedIds([]);
+        showToast('删除任务已发起，正在后台执行…', 'info');
+
+        movieApi.executeCleanupCandidates(requestBody)
+            .then(response => {
+                if (!response?.success) {
+                    showToast(getApiErrorMessage(response, '删除执行失败'), 'error');
+                    return;
+                }
+                const data = response.data || {};
+                showToast(
+                    `删除完成：已处理 ${data.executed || 0} 条，成功 ${data.deleted_jellyfin || 0} 条，跳过 ${(data.skipped || []).length} 条`,
+                    'success',
+                );
+                loadCandidates();
+            })
+            .catch(deleteError => {
+                logSafeError('Cleanup execute failed:', deleteError);
+                showToast(getApiErrorMessage(deleteError, '删除执行失败'), 'error');
+            });
     };
 
     const visibleSelectable = candidates.filter(item => item.status === 'candidate' || item.status === 'approved');

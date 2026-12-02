@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -17,6 +18,12 @@ class MaintenanceService:
     DAILY_MAINTENANCE_RUN_HOUR = 2
     DAILY_MAINTENANCE_CHECKPOINT_KEY = "daily_maintenance_last_success_date"
     DISK_PAUSED_HASHES_KEY = "disk_guard_paused_hashes"
+    # 磁盘熔断闸门落库：进程内 GLOBAL_SUBSCRIPTION_PAUSED 重启即丢，
+    # 且 dispatcher / 闸门根本读不到它 —— 熔断必须落成 config 键才能全链路生效。
+    DISK_GUARD_ACTIVE_KEY = "disk_guard_active"
+    # 磁盘余量读取路径（宿主机挂载点）。取不到时回退 qB 上报值。
+    DISK_MONITOR_PATH_KEY = "disk_monitor_path"
+    DEFAULT_DISK_MONITOR_PATH = "/hp"
     BACKFILL_CURSOR_KEY = "translation_backfill_cursor"
     # 回填游标起点：从最新发行日期往回扫
     BACKFILL_CURSOR_START = "9999-12-31"
@@ -193,23 +200,105 @@ class MaintenanceService:
             self._save_disk_paused_hashes([])
         return []
 
+    @staticmethod
+    def _is_mount_point(path: str) -> bool:
+        """只把真正的挂载点当作磁盘余量来源（避免测试机同路径误判）。"""
+        try:
+            resolved = os.path.realpath(path)
+            with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if len(line.split()) >= 2 and os.path.realpath(line.split()[1]) == resolved:
+                        return True
+        except Exception:
+            pass
+        return False
+
+    def _read_free_space(self, session: Any, base_url: str) -> Optional[float]:
+        """读真实磁盘余量（字节）。
+
+        qB 的 sync/maindata 增量根本不推 free_space_on_disk —— 进程一启动缓存
+        住首次值就再也不更新，且磁盘写满时上报 0。这里优先读宿主机挂载点，
+        读不到再回退 qB 上报值；两者都拿不到返回 None（此时不熔断，避免误停）。
+        """
+        # 读本地挂载点前先确认它真的是挂载点：测试机上 /hp 可能恰好存在但只是
+        # 当前盘的普通目录，读到的余量与 qB 下载盘无关，会误判。生产的 /hp 是
+        # 独立挂载（storage = qB 的 save_path 所在盘），/proc/mounts 可确认。
+        raw_path = self.db.get_config(self.DISK_MONITOR_PATH_KEY)
+        path = str(raw_path).strip() if raw_path else self.DEFAULT_DISK_MONITOR_PATH
+        if path and self._is_mount_point(path):
+            try:
+                return float(shutil.disk_usage(path).free)
+            except Exception:
+                pass
+
+        try:
+            state = self.qb_api.get_server_state(session, base_url)
+            raw = state.get("free_space_on_disk")
+            if raw is not None:
+                return self.safe_number(raw, -1)
+        except Exception:
+            pass
+        return None
+
+    def read_free_space_now(self) -> Optional[float]:
+        """实时读一次磁盘余量（字节），供 dispatcher 提交前预判 preallocate 占位。
+
+        与 60 秒一次的熔断检查解耦：qB 加种即按完整体积占位，两次检查之间
+        可能连发多个种把空间打穿，所以提交前必须现读现判。
+        """
+        try:
+            session, base_url = self.get_qb_session()
+            return self._read_free_space(session, base_url)
+        except Exception:
+            return None
+
+    def is_disk_guard_active(self) -> bool:
+        """磁盘熔断是否生效（落库，重启不丢；闸门与 dispatcher 读这里）。"""
+        try:
+            value = self.db.get_config(self.DISK_GUARD_ACTIVE_KEY)
+        except Exception:
+            return False
+        return str(value).lower() in ("1", "true", "yes", "on")
+
     def check_disk_space_logic(self, trigger_source: str = "auto") -> None:
         try:
             session, base_url = self.get_qb_session()
             if not session:
+                # qB 反代抖动（502）很常见，但磁盘仍可能已满 —— 本地挂载点能读到
+                # 就照常熔断，绝不能因为 qB 暂时不可达就放行新下载。
+                local_free = None
+                if self._is_mount_point(self.DEFAULT_DISK_MONITOR_PATH):
+                    try:
+                        local_free = float(shutil.disk_usage(self.DEFAULT_DISK_MONITOR_PATH).free)
+                    except Exception:
+                        pass
+                paused = self.get_subscription_paused()
+                threshold_bytes = self.get_disk_threshold_bytes()
+                if local_free is not None and local_free < threshold_bytes:
+                    self.set_subscription_paused(True)
+                elif paused and local_free is not None:
+                    # 空间已恢复但 qB 不在，先解熔；种子 resume 留给 qB 恢复后的下一轮
+                    self.set_subscription_paused(False)
                 if trigger_source == "auto":
                     self.task_registry.mark_heartbeat(
                         "disk_space_monitor_task",
                         summary={
                             "qb_connected": False,
                             "paused": self.get_subscription_paused(),
+                            "free_space_gb": round(local_free / (1024**3), 2) if local_free is not None else None,
                         },
                     )
                 return
 
-            state = self.qb_api.get_server_state(session, base_url)
-            free_space = state.get("free_space_on_disk", 0)
+            free_space = self._read_free_space(session, base_url)
             threshold_bytes = self.get_disk_threshold_bytes()
+            if free_space is None:
+                if trigger_source == "auto":
+                    self.task_registry.mark_success(
+                        "disk_space_monitor_task",
+                        summary={"qb_connected": bool(session), "free_space_gb": None, "threshold_gb": round(threshold_bytes / (1024**3), 2)},
+                    )
+                return
 
             self.logger.debug(
                 "[%s] Disk check: available %.2fGB / threshold %.2fGB",
@@ -219,27 +308,28 @@ class MaintenanceService:
             )
 
             paused = self.get_subscription_paused()
-            if free_space < threshold_bytes and free_space > 0:
+            if free_space < threshold_bytes:
                 # 优先尝试自动删除已看片腾出空间，再决定是否暂停下载
                 self._space_emergency_auto_delete()
                 # 重新读取空间（删除后可能已恢复）
-                try:
-                    state = self.qb_api.get_server_state(session, base_url)
-                    free_space = state.get("free_space_on_disk", 0)
-                except Exception:
-                    pass
-                if free_space < threshold_bytes and free_space > 0:
-                    if not paused:
+                retried = self._read_free_space(session, base_url)
+                if retried is not None:
+                    free_space = retried
+
+                if free_space < threshold_bytes:
+                    # 每轮都补暂停：新进队列的种子、qB 重启后自行恢复的种子都要重新按住。
+                    # 只有真的拿到空间不足的数值才熔断（free_space=0 也算，磁盘真满）。
+                    newly_paused = self._pause_jav_torrents_for_disk(session, base_url)
+                    if not paused or newly_paused:
                         self.logger.warning(
                             "Disk space is low (%.2f GB < %.0f GB); pausing jav download tasks.",
                             free_space / (1024**3),
                             threshold_bytes / (1024**3),
                         )
-                        self.set_subscription_paused(True)
-                        self._pause_jav_torrents_for_disk(session, base_url)
+                    self.set_subscription_paused(True)
             else:
                 quiet_active = qb_quiet_hours.is_active_now(self.db)
-                if paused and free_space >= threshold_bytes:
+                if paused:
                     self.set_subscription_paused(False)
                     if quiet_active:
                         # 静默窗口内只解除订阅熔断、不恢复种子，避免与 qb_quiet_hours 打架
@@ -257,7 +347,7 @@ class MaintenanceService:
                             threshold_bytes / (1024**3),
                         )
                         self._resume_jav_torrents_for_disk(session, base_url)
-                elif trigger_source == "manual" and not paused:
+                elif trigger_source == "manual":
                     if quiet_active:
                         self.logger.info("Manual disk check during quiet hours; skipping torrent resume.")
                     else:

@@ -2672,6 +2672,8 @@ def get_download_service() -> DownloadService:
             # 没有这个回调就只能等下一次 get_status 把缓存冲掉，中间整段空转。
             invalidate_qb_session=lambda: get_qb_service().invalidate_session(),
             is_quiet_now=lambda: quiet_hours_is_active_now(db),
+            is_disk_guard_active=lambda: get_global_subscription_paused(),
+            get_free_space_bytes=lambda: get_maintenance_service().read_free_space_now(),
         )
     return _download_service
 
@@ -2752,12 +2754,17 @@ _maintenance_service: Optional[MaintenanceService] = None
 
 
 def get_global_subscription_paused() -> bool:
+    # 落库优先：进程内变量重启即丢，dispatcher / 闸门读的是这里。
+    active = db.get_config("disk_guard_active")
+    if active is not None:
+        return str(active).lower() in ("1", "true", "yes", "on")
     return GLOBAL_SUBSCRIPTION_PAUSED
 
 
 def set_global_subscription_paused(value: bool) -> None:
     global GLOBAL_SUBSCRIPTION_PAUSED
     GLOBAL_SUBSCRIPTION_PAUSED = bool(value)
+    db.set_config("disk_guard_active", GLOBAL_SUBSCRIPTION_PAUSED)
 
 
 def get_maintenance_service() -> MaintenanceService:

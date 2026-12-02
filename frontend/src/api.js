@@ -535,7 +535,7 @@ export const movieApi = {
         `/api/cleanup/candidates/${encodePathSegment(candidateId)}/reject`,
         data,
     ),
-    executeCleanupCandidates: (data) => api.post('/api/cleanup/candidates/execute', data),
+    executeCleanupCandidates: (data) => api.post('/api/cleanup/candidates/execute', data, { timeout: 300000 }),
 
     // --- amane 媒体栈对接（方案 C：BusTerminal 不碰文件，靠 API 驱动 amane） ---
     getAmaneStatus: () => api.get('/api/amane/status'),
